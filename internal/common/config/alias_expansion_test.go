@@ -499,7 +499,7 @@ func TestExpandBotAliases_CompositeAIBots(t *testing.T) {
 	assert.Contains(t, expanded, "~ClaudeBot\\/\\d+\\.\\d+; \\+claudebot@anthropic\\.com")
 	assert.Contains(t, expanded, "*Claude-User*")
 	assert.Contains(t, expanded, "*Claude-SearchBot*")
-	assert.Contains(t, expanded, "~^Mozilla\\/5\\.0 AppleWebKit\\/537\\.36 \\(KHTML, like Gecko; compatible; Perplexity-User\\/\\d+\\.\\d+; \\+https:\\/\\/perplexity\\.ai\\/perplexity-user\\)")
+	assert.Contains(t, expanded, "~Perplexity-User\\/\\d+\\.\\d+; \\+https:\\/\\/perplexity\\.ai\\/perplexity-user\\)")
 	assert.Contains(t, expanded, "*Amazonbot/*")
 	assert.Contains(t, expanded, "*AMZN-User/*")
 }

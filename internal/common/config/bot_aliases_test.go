@@ -288,14 +288,14 @@ func TestGetBotAlias_PerplexityBot(t *testing.T) {
 	patterns, exists := GetBotAlias("PerplexityBot")
 	assert.True(t, exists)
 	assert.Len(t, patterns, 1)
-	assert.Contains(t, patterns, "~^Mozilla\\/5\\.0 AppleWebKit\\/537\\.36 \\(KHTML\\, like Gecko\\; compatible\\; PerplexityBot\\/\\d\\.\\d\\; \\+https:\\/\\/perplexity\\.ai\\/perplexitybot\\)")
+	assert.Contains(t, patterns, "~PerplexityBot\\/\\d+\\.\\d+; \\+https:\\/\\/perplexity\\.ai\\/perplexitybot\\)")
 }
 
 func TestGetBotAlias_PerplexityUserBot(t *testing.T) {
 	patterns, exists := GetBotAlias("PerplexityUserBot")
 	assert.True(t, exists)
 	assert.Len(t, patterns, 1)
-	assert.Contains(t, patterns, "~^Mozilla\\/5\\.0 AppleWebKit\\/537\\.36 \\(KHTML, like Gecko; compatible; Perplexity-User\\/\\d+\\.\\d+; \\+https:\\/\\/perplexity\\.ai\\/perplexity-user\\)")
+	assert.Contains(t, patterns, "~Perplexity-User\\/\\d+\\.\\d+; \\+https:\\/\\/perplexity\\.ai\\/perplexity-user\\)")
 }
 
 func TestGetBotAlias_AnthropicBot(t *testing.T) {

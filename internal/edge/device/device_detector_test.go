@@ -939,6 +939,18 @@ func TestAIBotUserAgentMatching(t *testing.T) {
 			shouldMatch: true,
 			description: "PerplexityBot - version 2.3 (regexp pattern)",
 		},
+		{
+			aliasName:   "PerplexityBot",
+			userAgent:   "Mozilla/5.0 (compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)",
+			shouldMatch: true,
+			description: "PerplexityBot - short form used since 2026-10-29",
+		},
+		{
+			aliasName:   "PerplexityBot",
+			userAgent:   "Mozilla/5.0 (compatible; PerplexityBot/1.0; +https://perplexity.ai/bot)",
+			shouldMatch: false,
+			description: "PerplexityBot - foreign url is not matched",
+		},
 
 		// PerplexityUserBot - Perplexity user bot
 		{
@@ -946,6 +958,12 @@ func TestAIBotUserAgentMatching(t *testing.T) {
 			userAgent:   "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; Perplexity-User/1.0; +https://perplexity.ai/perplexity-user)",
 			shouldMatch: true,
 			description: "Perplexity-User bot - exact match",
+		},
+		{
+			aliasName:   "PerplexityUserBot",
+			userAgent:   "Mozilla/5.0 (compatible; Perplexity-User/1.0; +https://perplexity.ai/perplexity-user)",
+			shouldMatch: true,
+			description: "Perplexity-User bot - short form used since 2026-10-29",
 		},
 
 		// AnthropicBot - Anthropic Claude bot

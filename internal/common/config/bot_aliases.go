@@ -62,11 +62,13 @@ var BotAliases = map[string][]string{
 		"~^Mozilla\\/5\\.0 AppleWebKit\\/537\\.36 \\(KHTML\\, like Gecko\\)\\; compatible\\; GPTBot\\/\\d\\.\\d\\; \\+https:\\/\\/openai\\.com\\/gptbot",
 		"~^Mozilla\\/5\\.0 AppleWebKit\\/537\\.36 \\(KHTML\\, like Gecko\\; compatible\\; GPTBot\\/\\d\\.\\d\\; \\+https:\\/\\/openai\\.com\\/gptbot\\)",
 	},
+	// Perplexity switched to "Mozilla/5.0 (compatible; PerplexityBot/1.0; +https://perplexity.ai/perplexitybot)"
+	// on 2026-10-29, so both aliases match token + version + url without the browser prefix.
 	"PerplexityBot": {
-		"~^Mozilla\\/5\\.0 AppleWebKit\\/537\\.36 \\(KHTML\\, like Gecko\\; compatible\\; PerplexityBot\\/\\d\\.\\d\\; \\+https:\\/\\/perplexity\\.ai\\/perplexitybot\\)",
+		"~PerplexityBot\\/\\d+\\.\\d+; \\+https:\\/\\/perplexity\\.ai\\/perplexitybot\\)",
 	},
 	"PerplexityUserBot": {
-		"~^Mozilla\\/5\\.0 AppleWebKit\\/537\\.36 \\(KHTML, like Gecko; compatible; Perplexity-User\\/\\d+\\.\\d+; \\+https:\\/\\/perplexity\\.ai\\/perplexity-user\\)",
+		"~Perplexity-User\\/\\d+\\.\\d+; \\+https:\\/\\/perplexity\\.ai\\/perplexity-user\\)",
 	},
 	"AnthropicBot": {
 		"~ClaudeBot\\/\\d+\\.\\d+; \\+claudebot@anthropic\\.com",
