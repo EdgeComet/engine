@@ -79,13 +79,28 @@ const (
 	CompressionNone   = "none"   // No compression
 	CompressionSnappy = "snappy" // Snappy compression (default)
 	CompressionLZ4    = "lz4"    // LZ4 compression
+	CompressionGzip   = "gzip"   // gzip compression
 )
 
 // Compression file extension constants
 const (
 	ExtSnappy = ".snappy"
 	ExtLZ4    = ".lz4"
+	ExtGzip   = ".gz"
 )
+
+// CompressionCodec pairs a storage.compression value with the file extension that marks it.
+type CompressionCodec struct {
+	Algorithm string
+	Ext       string
+}
+
+// CompressionCodecs lists every storage format; the extension alone marks it, so none may suffix another.
+var CompressionCodecs = []CompressionCodec{
+	{Algorithm: CompressionSnappy, Ext: ExtSnappy},
+	{Algorithm: CompressionLZ4, Ext: ExtLZ4},
+	{Algorithm: CompressionGzip, Ext: ExtGzip},
+}
 
 // CompressionMinSize is the minimum content size in bytes for compression to be applied.
 // Files smaller than this are stored uncompressed.

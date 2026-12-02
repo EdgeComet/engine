@@ -1347,17 +1347,15 @@ func validateStorageConfig(cfg *configtypes.EgConfig, hostsConfig *configtypes.H
 		return
 	}
 
-	// Validate compression algorithm
 	if cfg.Storage.Compression != "" {
-		validCompressions := map[string]bool{
-			types.CompressionNone:   true,
-			types.CompressionSnappy: true,
-			types.CompressionLZ4:    true,
+		accepted := []string{types.CompressionNone}
+		for _, codec := range types.CompressionCodecs {
+			accepted = append(accepted, codec.Algorithm)
 		}
-		if !validCompressions[cfg.Storage.Compression] {
+		if !slices.Contains(accepted, cfg.Storage.Compression) {
 			collector.Add(filename, 0,
-				"storage.compression must be 'none', 'snappy', 'lz4', or empty, got '%s'",
-				cfg.Storage.Compression)
+				"storage.compression must be one of '%s', or empty, got '%s'",
+				strings.Join(accepted, "', '"), cfg.Storage.Compression)
 		}
 	}
 

@@ -1953,6 +1953,39 @@ func (te *TestEnvironment) UpdateReplicateOnPull(enabled bool) error {
 	return nil
 }
 
+// UpdateStorageCompression sets storage.compression in one EG's config. It takes effect on restart.
+func (te *TestEnvironment) UpdateStorageCompression(egNum int, algorithm string) error {
+	if te.TempConfigDir == "" {
+		return fmt.Errorf("temp config directory not set")
+	}
+
+	configPath := filepath.Join(te.TempConfigDir, fmt.Sprintf("eg%d", egNum), "edge-gateway.yaml")
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("failed to read EG%d config: %w", egNum, err)
+	}
+
+	var configMap map[string]interface{}
+	if err := yaml.Unmarshal(data, &configMap); err != nil {
+		return fmt.Errorf("failed to parse EG%d config: %w", egNum, err)
+	}
+
+	storage, ok := configMap["storage"].(map[string]interface{})
+	if !ok {
+		return fmt.Errorf("storage section not found in EG%d config", egNum)
+	}
+	storage["compression"] = algorithm
+
+	updatedData, err := yaml.Marshal(configMap)
+	if err != nil {
+		return fmt.Errorf("failed to marshal EG%d config: %w", egNum, err)
+	}
+	if err := os.WriteFile(configPath, updatedData, 0644); err != nil {
+		return fmt.Errorf("failed to write EG%d config: %w", egNum, err)
+	}
+	return nil
+}
+
 // DisableShardingOnEG disables cache_sharding on a specific EG
 func (te *TestEnvironment) DisableShardingOnEG(egNum int) error {
 	if te.TempConfigDir == "" {

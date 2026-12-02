@@ -63,6 +63,11 @@ type stampHarness struct {
 
 func newStampHarness(t *testing.T) *stampHarness {
 	t.Helper()
+	return newStampHarnessWith(t, false)
+}
+
+func newStampHarnessWith(t *testing.T, serveEncoded bool) *stampHarness {
+	t.Helper()
 
 	mr, err := miniredis.Run()
 	require.NoError(t, err)
@@ -83,7 +88,7 @@ func newStampHarness(t *testing.T) *stampHarness {
 
 	return &stampHarness{
 		ro: &RenderOrchestrator{
-			cacheCoord:       NewCacheCoordinator(metadataStore, fsCache, cacheService, &stubShardingManager{egID: "eg-test"}, stampMetrics, logger),
+			cacheCoord:       NewCacheCoordinator(metadataStore, fsCache, cacheService, &stubShardingManager{egID: "eg-test"}, stampMetrics, serveEncoded, logger),
 			lockCoord:        NewLockCoordinator(metadataStore, logger),
 			responseWriter:   NewResponseWriter(),
 			bypassSvc:        bypassSvc,

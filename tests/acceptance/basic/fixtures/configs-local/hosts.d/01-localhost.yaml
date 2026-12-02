@@ -76,7 +76,19 @@ hosts:
 
     # Comprehensive URL rules for pattern matching tests
     url_rules:
-      # --- COMPRESSION TESTS (for compression_test.go) ---
+      # --- COMPRESSION TESTS (for compression_test.go and serve_encoded_test.go) ---
+      # Vary from the origin is served, so Accept-Encoding has a value to be appended to
+      - match: "/compression-test/vary/*"
+        action: "render"
+        headers:
+          safe_response_add:
+            - "Vary"
+        render:
+          events:
+            wait_for: "networkIdle"
+          cache:
+            ttl: 1h
+
       - match: "/compression-test/*"
         action: "render"
         render:

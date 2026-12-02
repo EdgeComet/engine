@@ -1,8 +1,11 @@
 package orchestrator
 
 import (
+	"bytes"
 	"fmt"
 	"net/url"
+
+	"github.com/valyala/fasthttp"
 
 	"github.com/edgecomet/engine/internal/common/urlutil"
 	"github.com/edgecomet/engine/internal/edge/edgectx"
@@ -42,4 +45,13 @@ func ExtractURL(renderCtx *edgectx.RenderContext, ssrfProtection bool) (string, 
 	}
 
 	return targetURL, nil
+}
+
+// requestAcceptEncoding returns the request's Accept-Encoding, every field line joined into one list.
+func requestAcceptEncoding(renderCtx *edgectx.RenderContext) []byte {
+	values := renderCtx.HTTPCtx.Request.Header.PeekAll(fasthttp.HeaderAcceptEncoding)
+	if len(values) == 1 {
+		return values[0]
+	}
+	return bytes.Join(values, []byte{','})
 }

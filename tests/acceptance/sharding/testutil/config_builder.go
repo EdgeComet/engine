@@ -56,8 +56,9 @@ func (b *ConfigBuilder) buildEGConfigBase(egConfig EdgeGatewayConfig) *config.Eg
 			DB:       b.testConfig.Redis.DB,
 		},
 		Storage: config.GlobalStorageConfig{
-			BasePath:    cacheBasePath,
-			Compression: types.CompressionSnappy, // Enable compression for sharding tests
+			BasePath:     cacheBasePath,
+			Compression:  types.CompressionGzip,
+			ServeEncoded: true,
 		},
 		CacheSharding: &types.CacheShardingConfig{
 			Enabled:              ptrBool(true),
@@ -166,6 +167,9 @@ func (b *ConfigBuilder) WriteTestConfigs(tempDir string) error {
 	eg2Config := b.BuildEG2Config()
 	eg3Config := b.BuildEG3Config()
 	rsConfig := b.BuildRSConfig()
+	eg1Config.EventLogging = eventLoggingIn(filepath.Join(tempDir, "eg1"))
+	eg2Config.EventLogging = eventLoggingIn(filepath.Join(tempDir, "eg2"))
+	eg3Config.EventLogging = eventLoggingIn(filepath.Join(tempDir, "eg3"))
 
 	// Marshal to YAML
 	eg1Data, err := yaml.Marshal(eg1Config)

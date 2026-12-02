@@ -80,7 +80,7 @@ func successPathService(t *testing.T) (*RecacheService, *captureEmitter) {
 
 	emitter := &captureEmitter{}
 	rs := &RecacheService{
-		cacheCoord:    orchestrator.NewCacheCoordinator(metadataStore, fsCache, cacheService, localShardingManager{}, nil, logger),
+		cacheCoord:    orchestrator.NewCacheCoordinator(metadataStore, fsCache, cacheService, localShardingManager{}, nil, false, logger),
 		metadataStore: metadataStore,
 		eventEmitter:  emitter,
 		instanceID:    testEGInstanceID,

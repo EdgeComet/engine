@@ -16,6 +16,7 @@ import (
 	customredis "github.com/edgecomet/engine/internal/common/redis"
 	"github.com/edgecomet/engine/internal/edge/cache"
 	"github.com/edgecomet/engine/internal/edge/edgectx"
+	"github.com/edgecomet/engine/internal/edge/metrics"
 	"github.com/edgecomet/engine/internal/edge/sharding"
 	"github.com/edgecomet/engine/pkg/types"
 )
@@ -31,9 +32,10 @@ const (
 var pullContent = []byte("<html><body>pulled from a peer</body></html>")
 
 // pullShardingManager is a sharding-enabled EG whose peers are all healthy and always answer a
-// pull with pullContent. isTarget is what hash distribution says about this EG.
+// pull with content. isTarget is what hash distribution says about this EG.
 type pullShardingManager struct {
 	isTarget bool
+	content  []byte
 }
 
 func (s *pullShardingManager) IsEnabled() bool { return true }
@@ -47,7 +49,7 @@ func (s *pullShardingManager) PushToTargets(context.Context, *types.CacheKey, []
 	return nil, nil
 }
 func (s *pullShardingManager) PullFromRemote(context.Context, *types.CacheKey, []string) ([]byte, error) {
-	return pullContent, nil
+	return s.content, nil
 }
 func (s *pullShardingManager) GetEgID() string                  { return pullSelfEgID }
 func (s *pullShardingManager) GetReplicationFactor() int        { return pullReplicationFactor }
@@ -62,6 +64,18 @@ type pullHarness struct {
 }
 
 func newPullHarness(t *testing.T, isTarget bool) *pullHarness {
+	t.Helper()
+	return newPullHarnessServing(t, isTarget, pullContent, nil)
+}
+
+// newPullHarnessServing builds a harness whose peers answer every pull with content.
+func newPullHarnessServing(t *testing.T, isTarget bool, content []byte, metricsCollector *metrics.MetricsCollector) *pullHarness {
+	t.Helper()
+	return newPullHarnessWith(t, isTarget, content, metricsCollector, false)
+}
+
+// newPullHarnessWith is newPullHarnessServing with storage.serve_encoded set to serveEncoded.
+func newPullHarnessWith(t *testing.T, isTarget bool, content []byte, metricsCollector *metrics.MetricsCollector, serveEncoded bool) *pullHarness {
 	t.Helper()
 
 	mr, err := miniredis.Run()
@@ -78,7 +92,8 @@ func newPullHarness(t *testing.T, isTarget bool) *pullHarness {
 
 	return &pullHarness{
 		ro: &RenderOrchestrator{
-			cacheCoord:     NewCacheCoordinator(metadataStore, fsCache, cacheService, &pullShardingManager{isTarget: isTarget}, nil, logger),
+			cacheCoord: NewCacheCoordinator(metadataStore, fsCache, cacheService,
+				&pullShardingManager{isTarget: isTarget, content: content}, metricsCollector, serveEncoded, logger),
 			responseWriter: NewResponseWriter(),
 			logger:         logger,
 		},
@@ -90,19 +105,25 @@ func newPullHarness(t *testing.T, isTarget bool) *pullHarness {
 // this EG has no local copy until a pull stores one.
 func (h *pullHarness) seedEntry(t *testing.T, renderCtx *edgectx.RenderContext, egIDs []string) *cache.CacheMetadata {
 	t.Helper()
+	return h.seedStoredEntry(t, renderCtx, egIDs, "", pullContent, pullContent)
+}
+
+// seedStoredEntry is seedEntry for a body kept on disk as stored, under the extension ext.
+func (h *pullHarness) seedStoredEntry(t *testing.T, renderCtx *edgectx.RenderContext, egIDs []string, ext string, body, stored []byte) *cache.CacheMetadata {
+	t.Helper()
 
 	now := time.Now().UTC()
 	expiresAt := now.Add(pullCacheTTL)
 	entry := &cache.CacheMetadata{
 		Key:        renderCtx.CacheKey.String(),
 		URL:        renderCtx.TargetURL,
-		FilePath:   h.metadata.GenerateFilePath(renderCtx.CacheKey, expiresAt),
+		FilePath:   h.metadata.GenerateFilePath(renderCtx.CacheKey, expiresAt) + ext,
 		HostID:     renderCtx.Host.ID,
 		Dimension:  renderCtx.Dimension,
 		CreatedAt:  now,
 		ExpiresAt:  expiresAt,
-		Size:       int64(len(pullContent)),
-		DiskSize:   int64(len(pullContent)),
+		Size:       int64(len(body)),
+		DiskSize:   int64(len(stored)),
 		Source:     cache.SourceRender,
 		StatusCode: fasthttp.StatusOK,
 		EgIDs:      egIDs,

@@ -1386,3 +1386,17 @@ func TestResolver_ResolveHostLevelIgnoresURLRules(t *testing.T) {
 	assert.Equal(t, "RuleUA/1.0", forURL.Bypass.UserAgent)
 	assert.Equal(t, 20*time.Second, forURL.Bypass.Timeout)
 }
+
+func TestResolver_CompressionAppliesToEveryAction(t *testing.T) {
+	host := buildTestHost()
+	host.URLRules = []types.URLRule{
+		{Match: "/api/*", Action: types.ActionBypass},
+		{Match: "/admin/*", Action: types.ActionBlock},
+	}
+	resolver := NewConfigResolver(buildTestGlobalRender(), buildTestGlobalBypass(), nil, nil, nil, nil, types.CompressionGzip, host)
+
+	for _, url := range []string{"https://example.com/page", "https://example.com/api/items", "https://example.com/admin/users"} {
+		assert.Equal(t, types.CompressionGzip, resolver.ResolveForURL(url).Compression, url)
+	}
+	assert.Equal(t, types.CompressionGzip, resolver.ResolveHostLevel().Compression)
+}

@@ -1154,6 +1154,79 @@ func TestMetadataStore_UpdateLastBotHit(t *testing.T) {
 	})
 }
 
+func TestMetadataStore_DeleteMetadataIfUnchanged(t *testing.T) {
+	const (
+		observedDiskSize = 2500
+		newerDiskSize    = 2600
+	)
+	cacheKey := &types.CacheKey{HostID: 1, DimensionID: 1, URLHash: 43}
+	metaKey := "meta:" + cacheKey.String()
+	createdAt := time.Unix(1700000000, 0).UTC()
+
+	store := func(t *testing.T, ms *MetadataStore, created time.Time, diskSize int64) *CacheMetadata {
+		t.Helper()
+		entry := &CacheMetadata{
+			Key:        cacheKey.String(),
+			FilePath:   ms.GenerateFilePath(cacheKey, created.Add(time.Hour)) + types.ExtGzip,
+			HostID:     cacheKey.HostID,
+			CreatedAt:  created,
+			ExpiresAt:  time.Now().UTC().Add(time.Hour),
+			Size:       observedDiskSize * 4,
+			DiskSize:   diskSize,
+			Source:     SourceRender,
+			StatusCode: 200,
+		}
+		require.NoError(t, ms.StoreMetadata(context.Background(), entry, cacheKey, 0))
+		return entry
+	}
+
+	t.Run("deletes the entry the reader saw", func(t *testing.T) {
+		ms, mr := setupTestMetadataStore(t)
+		observed := store(t, ms, createdAt, observedDiskSize)
+
+		deleted, err := ms.DeleteMetadataIfUnchanged(context.Background(), cacheKey, observed)
+
+		require.NoError(t, err)
+		assert.True(t, deleted)
+		assert.False(t, mr.Exists(metaKey))
+	})
+
+	t.Run("keeps a newer save with another disk_size", func(t *testing.T) {
+		ms, mr := setupTestMetadataStore(t)
+		observed := store(t, ms, createdAt, observedDiskSize)
+		store(t, ms, createdAt, newerDiskSize)
+
+		deleted, err := ms.DeleteMetadataIfUnchanged(context.Background(), cacheKey, observed)
+
+		require.NoError(t, err)
+		assert.False(t, deleted)
+		assert.Equal(t, strconv.Itoa(newerDiskSize), mr.HGet(metaKey, "disk_size"))
+	})
+
+	t.Run("keeps a newer save with another created_at", func(t *testing.T) {
+		ms, mr := setupTestMetadataStore(t)
+		observed := store(t, ms, createdAt, observedDiskSize)
+		store(t, ms, createdAt.Add(time.Second), observedDiskSize)
+
+		deleted, err := ms.DeleteMetadataIfUnchanged(context.Background(), cacheKey, observed)
+
+		require.NoError(t, err)
+		assert.False(t, deleted)
+		assert.True(t, mr.Exists(metaKey))
+	})
+
+	t.Run("absent metadata is a no-op", func(t *testing.T) {
+		ms, mr := setupTestMetadataStore(t)
+		observed := &CacheMetadata{CreatedAt: createdAt, DiskSize: observedDiskSize}
+
+		deleted, err := ms.DeleteMetadataIfUnchanged(context.Background(), cacheKey, observed)
+
+		require.NoError(t, err)
+		assert.False(t, deleted)
+		assert.False(t, mr.Exists(metaKey))
+	})
+}
+
 func TestCacheMetadata_FetchURL(t *testing.T) {
 	const (
 		spelling    = "https://example.com/a%2Cb/53"

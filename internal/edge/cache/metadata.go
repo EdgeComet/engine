@@ -380,6 +380,26 @@ func (ms *MetadataStore) DeleteMetadata(ctx context.Context, cacheKey *types.Cac
 	return ms.redis.Del(ctx, metaKey)
 }
 
+// A newer save in the same expiry minute keeps file_path; created_at and disk_size tell its hash apart.
+const luaDeleteMetadataIfUnchanged = `
+if redis.call("HGET", KEYS[1], "created_at") == ARGV[1] and redis.call("HGET", KEYS[1], "disk_size") == ARGV[2] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+`
+
+// DeleteMetadataIfUnchanged deletes the metadata only while it still describes the observed entry.
+func (ms *MetadataStore) DeleteMetadataIfUnchanged(ctx context.Context, cacheKey *types.CacheKey, observed *CacheMetadata) (bool, error) {
+	metaKey := ms.keyGenerator.GenerateMetadataKey(cacheKey)
+	result, err := ms.redis.Eval(ctx, luaDeleteMetadataIfUnchanged, []string{metaKey},
+		strconv.FormatInt(observed.CreatedAt.Unix(), 10), strconv.FormatInt(observed.DiskSize, 10))
+	if err != nil {
+		return false, fmt.Errorf("failed to delete unchanged metadata: %w", err)
+	}
+	deleted, _ := result.(int64)
+	return deleted > 0, nil
+}
+
 func (ms *MetadataStore) storeMetadata(ctx context.Context, metadata *CacheMetadata, cacheKey *types.CacheKey, staleTTL time.Duration) error {
 	metaKey := ms.keyGenerator.GenerateMetadataKey(cacheKey)
 

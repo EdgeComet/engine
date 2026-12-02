@@ -48,7 +48,7 @@ func TestWriteCacheResponse_StaleDetection(t *testing.T) {
 			CreatedAt:  time.Now().UTC().Add(-2 * time.Hour),
 		}
 		resp := &cache.CacheResponse{
-			Content:  []byte("<html>test</html>"),
+			Variant:  cache.IdentityVariant([]byte("<html>test</html>")),
 			CacheAge: 2 * time.Hour,
 		}
 
@@ -80,7 +80,7 @@ func TestWriteCacheResponse_StaleDetection(t *testing.T) {
 			CreatedAt:  time.Now().UTC().Add(-2 * time.Hour),
 		}
 		resp := &cache.CacheResponse{
-			Content:  []byte("<html>test</html>"),
+			Variant:  cache.IdentityVariant([]byte("<html>test</html>")),
 			CacheAge: 2 * time.Hour,
 		}
 
@@ -112,7 +112,7 @@ func TestWriteCacheResponse_StaleDetection(t *testing.T) {
 			CreatedAt:  time.Now().UTC().Add(-2 * time.Hour),
 		}
 		resp := &cache.CacheResponse{
-			Content:  []byte("<html>test</html>"),
+			Variant:  cache.IdentityVariant([]byte("<html>test</html>")),
 			CacheAge: 2 * time.Hour,
 		}
 
@@ -139,7 +139,7 @@ func TestWriteCacheResponse_StaleDetection(t *testing.T) {
 			CreatedAt:  time.Now().UTC().Add(-4 * time.Hour),
 		}
 		resp := &cache.CacheResponse{
-			Content:  []byte("<html>test</html>"),
+			Variant:  cache.IdentityVariant([]byte("<html>test</html>")),
 			CacheAge: 4 * time.Hour,
 		}
 
@@ -324,19 +324,20 @@ func TestResponseWriters_KeepAliveEnabled(t *testing.T) {
 
 	t.Run("rendered response", func(t *testing.T) {
 		renderCtx := newTestRenderContext(&config.ResolvedConfig{})
-		err := rw.WriteRenderedResponse(renderCtx, []byte("<html>ok</html>"), 200, "", "rs-1", nil)
+		err := rw.WriteRenderedResponse(renderCtx, cache.IdentityVariant([]byte("<html>ok</html>")), 200, "", "rs-1", nil)
 		assert.NoError(t, err)
 		assert.False(t, renderCtx.HTTPCtx.Response.ConnectionClose(), "rendered response must not force Connection: close")
 	})
 
 	t.Run("bypass response", func(t *testing.T) {
 		renderCtx := newTestRenderContext(&config.ResolvedConfig{})
-		err := rw.WriteBypassResponse(renderCtx, &bypass.BypassResponse{
+		bypassResp := &bypass.BypassResponse{
 			StatusCode:  200,
 			Body:        []byte("<html>ok</html>"),
 			ContentType: "text/html; charset=utf-8",
 			Headers:     map[string][]string{},
-		})
+		}
+		err := rw.WriteBypassResponse(renderCtx, bypassResp, cache.IdentityVariant(bypassResp.Body))
 		assert.NoError(t, err)
 		assert.False(t, renderCtx.HTTPCtx.Response.ConnectionClose(), "bypass response must not force Connection: close")
 	})
@@ -349,7 +350,7 @@ func TestResponseWriters_KeepAliveEnabled(t *testing.T) {
 			ExpiresAt:  time.Now().UTC().Add(time.Hour),
 			CreatedAt:  time.Now().UTC(),
 		}
-		err := rw.WriteCacheResponse(renderCtx, entry, &cache.CacheResponse{Content: []byte("<html>ok</html>")})
+		err := rw.WriteCacheResponse(renderCtx, entry, &cache.CacheResponse{Variant: cache.IdentityVariant([]byte("<html>ok</html>"))})
 		assert.NoError(t, err)
 		assert.False(t, renderCtx.HTTPCtx.Response.ConnectionClose(), "cache response must not force Connection: close")
 	})
@@ -397,7 +398,7 @@ func TestWriteCacheResponse_LocationGatedByStatus(t *testing.T) {
 			ExpiresAt:  time.Now().UTC().Add(time.Hour),
 			CreatedAt:  time.Now().UTC(),
 		}
-		resp := &cache.CacheResponse{Content: []byte("<html>page</html>")}
+		resp := &cache.CacheResponse{Variant: cache.IdentityVariant([]byte("<html>page</html>"))}
 
 		assert.NoError(t, rw.WriteCacheResponse(renderCtx, entry, resp))
 		assert.Empty(t, renderCtx.HTTPCtx.Response.Header.Peek("Location"))
@@ -414,7 +415,7 @@ func TestWriteCacheResponse_LocationGatedByStatus(t *testing.T) {
 			ExpiresAt:  time.Now().UTC().Add(time.Hour),
 			CreatedAt:  time.Now().UTC(),
 		}
-		resp := &cache.CacheResponse{Content: []byte("<html>moved</html>")}
+		resp := &cache.CacheResponse{Variant: cache.IdentityVariant([]byte("<html>moved</html>"))}
 
 		assert.NoError(t, rw.WriteCacheResponse(renderCtx, entry, resp))
 		assert.Equal(t, "https://example.com/new-page", string(renderCtx.HTTPCtx.Response.Header.Peek("Location")))

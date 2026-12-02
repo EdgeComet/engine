@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -12,22 +13,23 @@ import (
 )
 
 const (
-	redisOperationTimeout = 5 * time.Second
+	redisOperationTimeout           = 5 * time.Second
+	unreadableMetadataDeleteTimeout = 2 * time.Second
 )
 
 // CacheResponse holds cache information for serving
 // Supports both file-based and memory-based serving modes
-// IMPORTANT: Either FilePath OR Content should be set, never both
+// IMPORTANT: Either FilePath OR Variant.Body should be set, never both
 type CacheResponse struct {
-	FilePath    string        // File-based serving: path to cache file on disk
-	Content     []byte        // Memory-based serving: cache content in memory
-	ContentSize int64         // Size of content (for both modes)
+	FilePath    string        // File-based serving: path to an uncompressed cache file on disk
+	Variant                   // Memory-based serving: the body in memory and its encoding
+	ContentSize int64         // Decoded size of the entry (for both modes)
 	CacheAge    time.Duration // Age of cache entry
 }
 
 // IsMemoryBased returns true if this response should be served from memory
 func (cr *CacheResponse) IsMemoryBased() bool {
-	return len(cr.Content) > 0
+	return len(cr.Body) > 0
 }
 
 // IsFileBased returns true if this response should be served from file
@@ -88,9 +90,9 @@ func (cs *CacheService) GetCacheEntry(renderCtx *edgectx.RenderContext) (*CacheM
 }
 
 // GetCacheFile prepares cache file information for serving
-// For compressed files: reads and decompresses content, returns memory-based response
+// For compressed files: reads the stored bytes and selects the variant to send, returns memory-based response
 // For uncompressed files: returns file path for SendFile-based serving
-func (cs *CacheService) GetCacheFile(cacheEntry *CacheMetadata, logger *zap.Logger) (*CacheResponse, error) {
+func (cs *CacheService) GetCacheFile(cacheEntry *CacheMetadata, serveEncoded bool, acceptEncoding []byte, logger *zap.Logger) (*CacheResponse, error) {
 	// Convert relative path (from Redis) to absolute path (for filesystem)
 	absolutePath, err := cs.metadata.GetAbsoluteFilePath(cacheEntry.FilePath)
 	if err != nil {
@@ -104,40 +106,47 @@ func (cs *CacheService) GetCacheFile(cacheEntry *CacheMetadata, logger *zap.Logg
 	// Calculate cache age
 	cacheAge := time.Now().UTC().Sub(cacheEntry.CreatedAt)
 
-	// Check if file is compressed - need to decompress before serving
 	if IsCompressed(absolutePath) {
-		content, err := cs.filesystem.ReadCompressed(absolutePath)
+		algorithm := DetectAlgorithmFromPath(absolutePath)
+		stored, err := cs.filesystem.ReadHTML(absolutePath)
 		if err != nil {
-			algorithm := DetectAlgorithmFromPath(absolutePath)
+			logger.Warn("Cache file read failed, treating as miss",
+				zap.String("file_path", absolutePath),
+				zap.String("algorithm", algorithm),
+				zap.Error(err))
+			cs.deleteUnreadableMetadata(cacheEntry, logger)
+			return nil, fmt.Errorf("%w: %w", ErrDecompression, err)
+		}
+
+		variant, err := SelectVariant(serveEncoded, acceptEncoding, stored, cacheEntry)
+		if errors.Is(err, ErrStoredSizeMismatch) {
+			// A newer save in the same expiry minute may own this path and its metadata.
+			logger.Warn("Cache file size differs from disk_size, treating as miss",
+				zap.String("file_path", absolutePath),
+				zap.String("algorithm", algorithm),
+				zap.Error(err))
+			cs.deleteMismatchedMetadata(cacheEntry, logger)
+			return nil, err
+		}
+		if err != nil {
 			logger.Warn("Cache decompression failed, treating as miss",
 				zap.String("file_path", absolutePath),
 				zap.String("algorithm", algorithm),
 				zap.Error(err))
-
-			// Self-healing: delete metadata to trigger re-render
-			cacheKey, parseErr := types.ParseCacheKey(cacheEntry.Key)
-			if parseErr == nil {
-				deleteCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				if deleteErr := cs.metadata.DeleteMetadata(deleteCtx, cacheKey); deleteErr != nil {
-					logger.Warn("Failed to delete corrupted cache metadata",
-						zap.String("cache_key", cacheEntry.Key),
-						zap.Error(deleteErr))
-				}
-			}
-
-			return nil, fmt.Errorf("%w: %w", ErrDecompression, err)
+			cs.deleteUnreadableMetadata(cacheEntry, logger)
+			return nil, err
 		}
 
-		logger.Debug("Cache file decompressed for serving",
+		logger.Debug("Cache file prepared from memory",
 			zap.String("absolute_path", absolutePath),
 			zap.Duration("cache_age", cacheAge),
 			zap.Int64("original_size", cacheEntry.Size),
-			zap.Int("decompressed_size", len(content)))
+			zap.Int("body_size", len(variant.Body)),
+			zap.String("content_encoding", variant.ContentEncoding))
 
 		return &CacheResponse{
-			Content:     content,
-			ContentSize: cacheEntry.Size, // Original uncompressed size
+			Variant:     variant,
+			ContentSize: cacheEntry.Size,
 			CacheAge:    cacheAge,
 		}, nil
 	}
@@ -155,6 +164,42 @@ func (cs *CacheService) GetCacheFile(cacheEntry *CacheMetadata, logger *zap.Logg
 		zap.Int64("size", cacheEntry.Size))
 
 	return response, nil
+}
+
+// deleteUnreadableMetadata drops the entry so the next request renders it again.
+func (cs *CacheService) deleteUnreadableMetadata(cacheEntry *CacheMetadata, logger *zap.Logger) {
+	cacheKey, err := types.ParseCacheKey(cacheEntry.Key)
+	if err != nil {
+		return
+	}
+	deleteCtx, cancel := context.WithTimeout(context.Background(), unreadableMetadataDeleteTimeout)
+	defer cancel()
+	if err := cs.metadata.DeleteMetadata(deleteCtx, cacheKey); err != nil {
+		logger.Warn("Failed to delete corrupted cache metadata",
+			zap.String("cache_key", cacheEntry.Key),
+			zap.Error(err))
+	}
+}
+
+// deleteMismatchedMetadata drops the entry unless a newer save has replaced its metadata since it was read.
+func (cs *CacheService) deleteMismatchedMetadata(cacheEntry *CacheMetadata, logger *zap.Logger) {
+	cacheKey, err := types.ParseCacheKey(cacheEntry.Key)
+	if err != nil {
+		return
+	}
+	deleteCtx, cancel := context.WithTimeout(context.Background(), unreadableMetadataDeleteTimeout)
+	defer cancel()
+	deleted, err := cs.metadata.DeleteMetadataIfUnchanged(deleteCtx, cacheKey, cacheEntry)
+	if err != nil {
+		logger.Warn("Failed to delete mismatched cache metadata",
+			zap.String("cache_key", cacheEntry.Key),
+			zap.Error(err))
+		return
+	}
+	if !deleted {
+		logger.Debug("Cache metadata changed since it was read, kept",
+			zap.String("cache_key", cacheEntry.Key))
+	}
 }
 
 // ReadCacheFile reads cache content from the filesystem (for sharding pull operations)
@@ -242,9 +287,7 @@ func (cs *CacheService) GetCacheMetadata(ctx context.Context, cacheKey *types.Ca
 
 // StoreRemoteCacheLocally stores pulled cache content locally
 // Used after successfully pulling from a remote EG
-// NOTE: Content bytes are already compressed (if compression enabled on origin EG).
-// The FilePath in metadata includes the compression extension (.snappy, .lz4).
-// We write bytes as-is without recompression or decompression.
+// Content is the peer's stored bytes, written unchanged; the FilePath extension names their format.
 func (cs *CacheService) StoreRemoteCacheLocally(ctx context.Context, cacheKey *types.CacheKey, content []byte, metadata *CacheMetadata) error {
 	// Convert relative path to absolute (includes compression extension from metadata)
 	absolutePath, err := cs.metadata.GetAbsoluteFilePath(metadata.FilePath)

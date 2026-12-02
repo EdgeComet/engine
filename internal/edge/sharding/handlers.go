@@ -103,9 +103,17 @@ func (m *Manager) handlePull(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	// Not ctx.SendFile: it re-encodes for Accept-Encoding and writes .fasthttp.* files into the cache tree.
+	if err := ctx.Response.SendFile(filePath); err != nil {
+		m.logger.Error("Failed to send cache file",
+			zap.String("cache_key", cacheKey.String()),
+			zap.String("path", filePath),
+			zap.Error(err))
+		httputil.JSONError(ctx, "internal server error", fasthttp.StatusInternalServerError)
+		return
+	}
 	ctx.Response.Header.Set("X-Shard-Metadata", string(metadataJSON))
 	ctx.Response.Header.SetContentType("text/html; charset=utf-8")
-	ctx.SendFile(filePath)
 
 	m.logger.Info("PULL served",
 		zap.String("cache_key", cacheKey.String()),

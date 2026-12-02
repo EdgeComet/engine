@@ -32,6 +32,9 @@ const (
 	EGInternalAuthHeader = "X-Internal-Auth"
 )
 
+// EGConfigFileName is the Edge Gateway config file every gateway of the suite reads.
+const EGConfigFileName = "edge-gateway.yaml"
+
 // ConfigBuilder builds typed daemon configs from TestEnvironmentConfig
 type ConfigBuilder struct {
 	testConfig *TestEnvironmentConfig
@@ -76,8 +79,9 @@ func (b *ConfigBuilder) BuildEGConfig(tempDir string) *config.EgConfig {
 			DB:       b.testConfig.Redis.DB,
 		},
 		Storage: config.GlobalStorageConfig{
-			BasePath:    cacheBasePath,
-			Compression: types.CompressionSnappy, // Explicitly set compression for tests
+			BasePath:     cacheBasePath,
+			Compression:  types.CompressionGzip,
+			ServeEncoded: true,
 		},
 		Render: config.GlobalRenderConfig{
 			Cache: types.RenderCacheConfig{
@@ -132,6 +136,17 @@ func (b *ConfigBuilder) BuildEGConfig(tempDir string) *config.EgConfig {
 	}
 }
 
+// BuildSecondaryEGConfig shares the suite's Redis, cache, hosts and eg_id, on its own ports, metrics off.
+func (b *ConfigBuilder) BuildSecondaryEGConfig(tempDir string, serverPort, internalPort int, compression string, serveEncoded bool) *config.EgConfig {
+	cfg := b.BuildEGConfig(tempDir)
+	cfg.Server.Listen = fmt.Sprintf(":%d", serverPort)
+	cfg.Internal.Listen = fmt.Sprintf("127.0.0.1:%d", internalPort)
+	cfg.Metrics = configtypes.MetricsConfig{Enabled: false}
+	cfg.Storage.Compression = compression
+	cfg.Storage.ServeEncoded = serveEncoded
+	return cfg
+}
+
 // BuildRSConfig builds Render Service configuration
 func (b *ConfigBuilder) BuildRSConfig() *config.RSConfig {
 	return &config.RSConfig{
@@ -171,34 +186,32 @@ func (b *ConfigBuilder) BuildRSConfig() *config.RSConfig {
 // WriteTestConfigs writes Edge Gateway and Render Service configs to temp directory
 // Also copies hosts.d/ directory from fixtures
 func (b *ConfigBuilder) WriteTestConfigs(tempDir string) error {
-	// Build configs
-	egConfig := b.BuildEGConfig(tempDir)
-	rsConfig := b.BuildRSConfig()
-
-	// Marshal to YAML
-	egData, err := yaml.Marshal(egConfig)
-	if err != nil {
-		return fmt.Errorf("failed to marshal EG config: %w", err)
+	if err := WriteEGConfig(tempDir, b.BuildEGConfig(tempDir)); err != nil {
+		return err
 	}
 
-	rsData, err := yaml.Marshal(rsConfig)
+	rsData, err := yaml.Marshal(b.BuildRSConfig())
 	if err != nil {
 		return fmt.Errorf("failed to marshal RS config: %w", err)
 	}
-
-	// Write EG config
-	egPath := filepath.Join(tempDir, "edge-gateway.yaml")
-	if err := os.WriteFile(egPath, egData, 0644); err != nil {
-		return fmt.Errorf("failed to write EG config: %w", err)
-	}
-
-	// Write RS config
 	rsPath := filepath.Join(tempDir, "render-service.yaml")
 	if err := os.WriteFile(rsPath, rsData, 0644); err != nil {
 		return fmt.Errorf("failed to write RS config: %w", err)
 	}
+	return nil
+}
 
-	// Copy hosts.d/ directory from fixtures
+// WriteEGConfig writes tempDir/edge-gateway.yaml and copies the hosts.d/ fixtures next to it.
+func WriteEGConfig(tempDir string, egConfig *config.EgConfig) error {
+	egData, err := yaml.Marshal(egConfig)
+	if err != nil {
+		return fmt.Errorf("failed to marshal EG config: %w", err)
+	}
+	egPath := filepath.Join(tempDir, EGConfigFileName)
+	if err := os.WriteFile(egPath, egData, 0644); err != nil {
+		return fmt.Errorf("failed to write EG config: %w", err)
+	}
+
 	hostsFixtureDir := filepath.Join("fixtures", "configs-local", "hosts.d")
 	hostsDestDir := filepath.Join(tempDir, "hosts.d")
 

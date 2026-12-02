@@ -47,6 +47,9 @@ type PrometheusMetrics struct {
 	cacheBytesSavedTotal         *prometheus.CounterVec
 	cacheDecompressionErrorTotal *prometheus.CounterVec
 
+	// cacheServedEncodingTotal counts hit and fresh bodies by path, stored format and sent encoding.
+	cacheServedEncodingTotal *prometheus.CounterVec
+
 	logger      *zap.Logger
 	httpHandler func(*fasthttp.RequestCtx)
 }
@@ -260,6 +263,16 @@ func NewPrometheusMetricsWithRegistry(namespace string, registerer prometheus.Re
 		[]string{"algorithm"},
 	)
 
+	pm.cacheServedEncodingTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: "eg",
+			Name:      "cache_served_encoding_total",
+			Help:      "Total cache-backed bodies served, by path (hit, fresh), stored format and sent encoding (gzip, identity)",
+		},
+		[]string{"path", "stored", "sent"},
+	)
+
 	// Register all metrics
 	registerer.MustRegister(
 		pm.requestsTotal,
@@ -281,6 +294,7 @@ func NewPrometheusMetricsWithRegistry(namespace string, registerer prometheus.Re
 		pm.cacheCompressionRatio,
 		pm.cacheBytesSavedTotal,
 		pm.cacheDecompressionErrorTotal,
+		pm.cacheServedEncodingTotal,
 	)
 
 	// Create HTTP handler - registerer implements Gatherer interface
@@ -437,4 +451,9 @@ func (pm *PrometheusMetrics) RecordBytesSaved(algorithm string, bytesSaved int64
 // RecordDecompressionError records a decompression failure
 func (pm *PrometheusMetrics) RecordDecompressionError(algorithm string) {
 	pm.cacheDecompressionErrorTotal.WithLabelValues(algorithm).Inc()
+}
+
+// RecordServedEncoding counts one hit or fresh response body
+func (pm *PrometheusMetrics) RecordServedEncoding(path, stored, sent string) {
+	pm.cacheServedEncodingTotal.WithLabelValues(path, stored, sent).Inc()
 }

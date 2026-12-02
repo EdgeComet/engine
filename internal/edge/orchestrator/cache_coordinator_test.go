@@ -583,7 +583,7 @@ func newOverrideCacheCoordinator(t *testing.T) (*CacheCoordinator, *miniredis.Mi
 	fsCache := cache.NewFilesystemCache(logger)
 	cacheService := cache.NewCacheService(metadataStore, fsCache, logger)
 
-	cc := NewCacheCoordinator(metadataStore, fsCache, cacheService, &stubShardingManager{egID: "eg-test"}, nil, logger)
+	cc := NewCacheCoordinator(metadataStore, fsCache, cacheService, &stubShardingManager{egID: "eg-test"}, nil, false, logger)
 	return cc, mr
 }
 
@@ -693,7 +693,7 @@ func TestSaveRenderCache_LocationGatedByStatus(t *testing.T) {
 		cacheKey := &types.CacheKey{HostID: 1, DimensionID: 1, URLHash: 0x2000}
 		renderCtx := newCtx(cacheKey)
 
-		err := cc.SaveRenderCache(renderCtx, &RenderServiceResult{
+		_, err := cc.SaveRenderCache(renderCtx, &RenderServiceResult{
 			HTML:             []byte("<html>page</html>"),
 			StatusCode:       200,
 			RedirectLocation: "https://example.com/final",
@@ -713,7 +713,7 @@ func TestSaveRenderCache_LocationGatedByStatus(t *testing.T) {
 		cacheKey := &types.CacheKey{HostID: 1, DimensionID: 1, URLHash: 0x3010}
 		renderCtx := newCtx(cacheKey)
 
-		err := cc.SaveRenderCache(renderCtx, &RenderServiceResult{
+		_, err := cc.SaveRenderCache(renderCtx, &RenderServiceResult{
 			StatusCode:       301,
 			RedirectLocation: "https://example.com/new-page",
 			Headers:          map[string][]string{"Content-Type": {"text/html"}},
@@ -766,7 +766,7 @@ func TestSaveCache_RedirectBodyIsNotStored(t *testing.T) {
 		cc, mr := newOverrideCacheCoordinator(t)
 		renderCtx := newCtx(&types.CacheKey{HostID: 1, DimensionID: 1, URLHash: 0xb301})
 
-		err := cc.SaveBypassCache(renderCtx, &bypass.BypassResponse{
+		_, err := cc.SaveBypassCache(renderCtx, &bypass.BypassResponse{
 			StatusCode: 301,
 			Body:       []byte(nginxMovedPermanentlyBody),
 			Headers: map[string][]string{
@@ -783,7 +783,7 @@ func TestSaveCache_RedirectBodyIsNotStored(t *testing.T) {
 		cc, mr := newOverrideCacheCoordinator(t)
 		renderCtx := newCtx(&types.CacheKey{HostID: 1, DimensionID: 1, URLHash: 0x5301})
 
-		err := cc.SaveRenderCache(renderCtx, &RenderServiceResult{
+		_, err := cc.SaveRenderCache(renderCtx, &RenderServiceResult{
 			HTML:             []byte(serializedRedirectBody),
 			StatusCode:       301,
 			RedirectLocation: "https://example.com/new-page",

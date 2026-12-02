@@ -139,6 +139,22 @@ storage:
   # Required
   base_path: "/var/cache/edgecomet"
 
+  # Format of new cache files: "none", "snappy", "lz4" or "gzip"
+  # Default: "snappy"
+  # gzip (level 6) files are about a quarter smaller than snappy's and take
+  # about 2 ms longer to write on a large page. Select gzip only once every
+  # Edge Gateway and cache reader runs a version that reads .gz files.
+  # Existing files keep their format until they expire. See Caching > Compression.
+  compression: "snappy"
+
+  # Send a .gz entry's stored bytes, unchanged, to requests that accept gzip,
+  # on cache hits and on responses the request itself caches as .gz
+  # Default: false
+  # Responses served from a .gz entry then carry Vary: Accept-Encoding. Turn it on
+  # after checking that the CDN or proxy in front of Edge Gateway relays gzip.
+  # See Caching > Serving gzip entries as stored.
+  serve_encoded: false
+
   cleanup:
     # Enable filesystem cleanup worker
     # Required

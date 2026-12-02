@@ -7,6 +7,14 @@ import (
 	"go.uber.org/zap"
 )
 
+// Label values of eg_cache_served_encoding_total; stored takes the types.Compression* names.
+const (
+	ServedPathHit          = "hit"
+	ServedPathFresh        = "fresh"
+	ServedEncodingGzip     = "gzip"
+	ServedEncodingIdentity = "identity"
+)
+
 // MetricsCollector centralizes all metrics recording with proper labeling
 type MetricsCollector struct {
 	prometheus *PrometheusMetrics
@@ -162,6 +170,11 @@ func (mc *MetricsCollector) RecordCompression(algorithm string, originalSize, co
 // AddCacheSize increments the cache size gauge by the given number of bytes
 func (mc *MetricsCollector) AddCacheSize(sizeBytes int64) {
 	mc.prometheus.AddCacheSize(float64(sizeBytes))
+}
+
+// RecordServedEncoding counts one hit ("hit") or fresh render/bypass ("fresh") response body
+func (mc *MetricsCollector) RecordServedEncoding(path, stored, sent string) {
+	mc.prometheus.RecordServedEncoding(path, stored, sent)
 }
 
 // RecordDecompressionError records a decompression failure

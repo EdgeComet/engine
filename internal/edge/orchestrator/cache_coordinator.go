@@ -48,6 +48,7 @@ type CacheCoordinator struct {
 	cacheService    *cache.CacheService
 	shardingManager ShardingManager
 	metrics         *metrics.MetricsCollector
+	serveEncoded    bool // storage.serve_encoded: gzip entries go out as stored to gzip clients
 	logger          *zap.Logger
 }
 
@@ -58,6 +59,7 @@ func NewCacheCoordinator(
 	cacheService *cache.CacheService,
 	shardingManager ShardingManager,
 	metricsCollector *metrics.MetricsCollector,
+	serveEncoded bool,
 	logger *zap.Logger,
 ) *CacheCoordinator {
 	return &CacheCoordinator{
@@ -66,6 +68,7 @@ func NewCacheCoordinator(
 		cacheService:    cacheService,
 		shardingManager: shardingManager,
 		metrics:         metricsCollector,
+		serveEncoded:    serveEncoded,
 		logger:          logger,
 	}
 }
@@ -107,7 +110,21 @@ func (cc *CacheCoordinator) IsFileLocal(metadata *cache.CacheMetadata) bool {
 	return metadata.HasEgID(cc.shardingManager.GetEgID())
 }
 
-// SaveCache saves content to cache with source-specific optimizations
+// StoredBody is a body a save wrote compressed; empty when stored raw, not written, or failed.
+type StoredBody struct {
+	Bytes     []byte
+	Algorithm string
+}
+
+// algorithmLabel names the stored format for the served-encoding metric.
+func (sb StoredBody) algorithmLabel() string {
+	if sb.Algorithm == "" {
+		return types.CompressionNone
+	}
+	return sb.Algorithm
+}
+
+// SaveCache saves content to cache with source-specific optimizations and returns the stored body.
 // Redirects (3xx): metadata-only cache (no disk write, no cluster push)
 // Content (2xx, 4xx, 5xx): full cache (disk write + cluster push)
 // Unified method for both render and bypass caching
@@ -122,7 +139,7 @@ func (cc *CacheCoordinator) SaveCache(
 	pushOnRender bool,
 	indexStatus types.IndexStatus,
 	title string,
-) error {
+) (StoredBody, error) {
 	// STEP 1: Generate file path
 	// IMPORTANT: Must use UTC for timezone consistency with cleanup worker
 	// File path timestamp represents cache expiration time (now + TTL)
@@ -131,7 +148,7 @@ func (cc *CacheCoordinator) SaveCache(
 	relativeFilePath := cc.metadata.GenerateFilePath(renderCtx.CacheKey, expiresAt)
 	absoluteFilePath, err := cc.metadata.GetAbsoluteFilePath(relativeFilePath)
 	if err != nil {
-		return fmt.Errorf("invalid cache file path: %w", err)
+		return StoredBody{}, fmt.Errorf("invalid cache file path: %w", err)
 	}
 
 	isRedirect := isRedirectStatusCode(statusCode)
@@ -146,6 +163,7 @@ func (cc *CacheCoordinator) SaveCache(
 	// Track content to write and disk size (may differ from original due to compression)
 	contentToWrite := content
 	diskSize := int64(len(content))
+	var stored StoredBody
 
 	// STEP 2: Write content to filesystem ONLY for non-redirects with content
 	if !isRedirect && !isMetadataOnly {
@@ -156,13 +174,14 @@ func (cc *CacheCoordinator) SaveCache(
 			renderCtx.Logger.Error("Compression failed",
 				zap.String("algorithm", compression),
 				zap.Error(err))
-			return fmt.Errorf("compression failed: %w", err)
+			return StoredBody{}, fmt.Errorf("compression failed: %w", err)
 		}
 
 		// Update file paths with compression extension
 		if ext != "" {
 			relativeFilePath = relativeFilePath + ext
 			absoluteFilePath = absoluteFilePath + ext
+			stored = StoredBody{Bytes: compressedContent, Algorithm: compression}
 		}
 
 		contentToWrite = compressedContent
@@ -179,7 +198,7 @@ func (cc *CacheCoordinator) SaveCache(
 				zap.String("absolute_path", absoluteFilePath),
 				zap.String("source", source),
 				zap.Error(err))
-			return fmt.Errorf("filesystem write failed: %w", err)
+			return StoredBody{}, fmt.Errorf("filesystem write failed: %w", err)
 		}
 
 		renderCtx.Logger.Info("Content written to disk successfully",
@@ -250,7 +269,7 @@ func (cc *CacheCoordinator) SaveCache(
 			zap.String("cache_key", renderCtx.CacheKey.String()),
 			zap.String("source", source),
 			zap.Error(err))
-		return fmt.Errorf("failed to store metadata: %w", err)
+		return StoredBody{}, fmt.Errorf("failed to store metadata: %w", err)
 	}
 
 	renderCtx.Logger.Debug("Cache entry created successfully",
@@ -289,7 +308,7 @@ func (cc *CacheCoordinator) SaveCache(
 			zap.String("source", source))
 	}
 
-	return nil
+	return stored, nil
 }
 
 // SaveRenderCache saves rendered content to cache using unified SaveCache method
@@ -297,7 +316,7 @@ func (cc *CacheCoordinator) SaveRenderCache(
 	renderCtx *edgectx.RenderContext,
 	renderResult *RenderServiceResult,
 	pageSEO *types.PageSEO,
-) error {
+) (StoredBody, error) {
 	// Ensure Location is in headers for redirects (render service provides it separately).
 	// RedirectLocation carries the render's final URL for every status code, not just 3xx,
 	// so it must be gated: stored on a 200 it makes every later cache hit serve a stray
@@ -421,7 +440,7 @@ func (cc *CacheCoordinator) pushCacheToCluster(renderCtx *edgectx.RenderContext,
 }
 
 // SaveBypassCache saves bypass response to cache using unified SaveCache method
-func (cc *CacheCoordinator) SaveBypassCache(renderCtx *edgectx.RenderContext, bypassResp *bypass.BypassResponse, pageSEO *types.PageSEO) error {
+func (cc *CacheCoordinator) SaveBypassCache(renderCtx *edgectx.RenderContext, bypassResp *bypass.BypassResponse, pageSEO *types.PageSEO) (StoredBody, error) {
 	// Filter headers using safe_response_headers configuration (forCache=true: block Set-Cookie)
 	headers := FilterHeaders(bypassResp.Headers, renderCtx.ResolvedConfig.SafeResponseHeaders, bypassResp.StatusCode, true)
 
@@ -465,11 +484,12 @@ func (cc *CacheCoordinator) SaveOverrideCache(
 	if override.StatusCode != 200 {
 		indexStatus = types.IndexStatusNon200
 	}
-	return cc.SaveCache(
+	_, err := cc.SaveCache(
 		renderCtx, nil, override.StatusCode, headers,
 		source, ttl, staleTTL,
 		false, indexStatus, "",
 	)
+	return err
 }
 
 // CanSaveBypassCache checks all preconditions for saving bypass cache.
@@ -493,21 +513,43 @@ func (cc *CacheCoordinator) CanSaveBypassCache(renderCtx *edgectx.RenderContext,
 	return true, ""
 }
 
-// GetCacheFileForServing prepares cache file information for serving
-func (cc *CacheCoordinator) GetCacheFileForServing(cacheEntry *cache.CacheMetadata, logger *zap.Logger) (*cache.CacheResponse, error) {
-	resp, err := cc.cacheService.GetCacheFile(cacheEntry, logger)
+// GetCacheFileForServing prepares a cache entry for serving in the encoding Accept-Encoding allows.
+func (cc *CacheCoordinator) GetCacheFileForServing(cacheEntry *cache.CacheMetadata, acceptEncoding []byte, logger *zap.Logger) (*cache.CacheResponse, error) {
+	resp, err := cc.cacheService.GetCacheFile(cacheEntry, cc.serveEncoded, acceptEncoding, logger)
 	if err != nil {
-		// Record decompression error metric if applicable
 		if errors.Is(err, cache.ErrDecompression) {
-			algorithm := cache.DetectAlgorithmFromPath(cacheEntry.FilePath)
-			if algorithm == "" {
-				algorithm = "unknown"
-			}
-			cc.metrics.RecordDecompressionError(algorithm)
+			cc.recordDecompressionError(cacheEntry.FilePath)
 		}
 		return nil, err
 	}
 	return resp, nil
+}
+
+func (cc *CacheCoordinator) recordDecompressionError(filePath string) {
+	if cc.metrics != nil {
+		cc.metrics.RecordDecompressionError(cache.DetectAlgorithmFromPath(filePath))
+	}
+}
+
+// FreshVariant picks the stored gzip bytes or the decoded body for a response the request just cached.
+func (cc *CacheCoordinator) FreshVariant(acceptEncoding, decoded []byte, stored StoredBody) cache.Variant {
+	sendStored, vary := cache.Negotiate(cc.serveEncoded, acceptEncoding, stored.Algorithm)
+	if sendStored {
+		return cache.Variant{Body: stored.Bytes, ContentEncoding: cache.ContentEncodingGzip, VaryAcceptEncoding: true}
+	}
+	return cache.Variant{Body: decoded, VaryAcceptEncoding: vary}
+}
+
+// recordServedEncoding counts one served body by path, stored format and sent encoding.
+func (cc *CacheCoordinator) recordServedEncoding(path, stored, contentEncoding string) {
+	if cc.metrics == nil {
+		return
+	}
+	sent := metrics.ServedEncodingIdentity
+	if contentEncoding == cache.ContentEncodingGzip {
+		sent = metrics.ServedEncodingGzip
+	}
+	cc.metrics.RecordServedEncoding(path, stored, sent)
 }
 
 // pullCacheContent is a private helper that pulls cache content from remote EGs
@@ -680,28 +722,19 @@ func (cc *CacheCoordinator) PullFromRemoteToMemory(renderCtx *edgectx.RenderCont
 	return content, true
 }
 
-// GetCacheResponseFromMemory prepares cache response for serving from memory
-// Decompresses content if needed and creates a memory-based CacheResponse
-func (cc *CacheCoordinator) GetCacheResponseFromMemory(metadata *cache.CacheMetadata, content []byte) *cache.CacheResponse {
-	cacheAge := time.Since(metadata.CreatedAt)
-
-	// Decompress if file path indicates compression
-	decompressed, err := cache.Decompress(content, metadata.FilePath)
+// GetCacheResponseFromMemory selects the variant of pulled bytes; a decode or size error is counted, never served.
+func (cc *CacheCoordinator) GetCacheResponseFromMemory(metadata *cache.CacheMetadata, content, acceptEncoding []byte) (*cache.CacheResponse, error) {
+	variant, err := cache.SelectVariant(cc.serveEncoded, acceptEncoding, content, metadata)
 	if err != nil {
-		// Log error but return compressed content as fallback
-		// This shouldn't happen in practice
-		cc.logger.Warn("Failed to decompress pulled content",
-			zap.String("file_path", metadata.FilePath),
-			zap.Error(err))
-		decompressed = content
+		cc.recordDecompressionError(metadata.FilePath)
+		return nil, err
 	}
 
 	return &cache.CacheResponse{
-		FilePath:    "",            // Empty for memory-based serving
-		Content:     decompressed,  // Decompressed content for serving
-		ContentSize: metadata.Size, // Original uncompressed size from metadata
-		CacheAge:    cacheAge,      // Age since creation
-	}
+		Variant:     variant,
+		ContentSize: metadata.Size,
+		CacheAge:    time.Since(metadata.CreatedAt),
+	}, nil
 }
 
 // IsStatusCodeCacheable checks if the given status code is in the cacheable list

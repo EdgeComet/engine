@@ -158,10 +158,11 @@ func NewRenderOrchestrator(
 	redisClient *redis.Client,
 	configManager configtypes.EGConfigManager,
 	shardingManager ShardingManager,
+	serveEncoded bool,
 	logger *zap.Logger,
 ) *RenderOrchestrator {
 	// Create specialized coordinators
-	cacheCoord := NewCacheCoordinator(metadata, fsCache, cacheService, shardingManager, metricsCollector, logger)
+	cacheCoord := NewCacheCoordinator(metadata, fsCache, cacheService, shardingManager, metricsCollector, serveEncoded, logger)
 	lockCoord := NewLockCoordinator(metadata, logger)
 	responseWriter := NewResponseWriter()
 
@@ -507,9 +508,10 @@ func (ro *RenderOrchestrator) executeRenderWithExplicitServing(renderCtx *edgect
 		// Skip ProcessContent to avoid running content processor on error page HTML
 		renderCtx.Logger.Info("No stale cache available, serving 5xx response directly")
 		startTime5xx := time.Now().UTC()
-		if err := ro.responseWriter.WriteRenderedResponse(renderCtx, renderResult.HTML, statusCode, redirectLocation, reservation.ServiceID, renderResult.Headers); err != nil {
+		if err := ro.responseWriter.WriteRenderedResponse(renderCtx, cache.IdentityVariant(renderResult.HTML), statusCode, redirectLocation, reservation.ServiceID, renderResult.Headers); err != nil {
 			return nil, err
 		}
+		ro.cacheCoord.recordServedEncoding(metrics.ServedPathFresh, types.CompressionNone, "")
 		return &RenderResult{
 			Source:       ServedFromRender,
 			ServiceID:    reservation.ServiceID,
@@ -574,10 +576,12 @@ func (ro *RenderOrchestrator) executeRenderWithExplicitServing(renderCtx *edgect
 	shouldCache := renderCtx.ResolvedConfig.Cache.TTL > 0 &&
 		isStatusCodeCacheable(statusCode, cacheableStatusCodes)
 
+	var stored StoredBody
 	if shouldCache {
 		// Use processed HTML (scripts stripped) for cache, not raw RS HTML
 		renderResult.HTML = html
-		if err := ro.cacheCoord.SaveRenderCache(renderCtx, renderResult, pageSEO); err != nil {
+		var err error
+		if stored, err = ro.cacheCoord.SaveRenderCache(renderCtx, renderResult, pageSEO); err != nil {
 			renderCtx.Logger.Error("Failed to save render to cache", zap.Error(err))
 			// Continue - we can still serve the response to client
 		}
@@ -606,9 +610,11 @@ func (ro *RenderOrchestrator) executeRenderWithExplicitServing(renderCtx *edgect
 
 	// Serve the rendered content with actual status code
 	startTime := time.Now().UTC()
-	if err := ro.responseWriter.WriteRenderedResponse(renderCtx, html, statusCode, redirectLocation, reservation.ServiceID, renderResult.Headers); err != nil {
+	body := ro.cacheCoord.FreshVariant(requestAcceptEncoding(renderCtx), html, stored)
+	if err := ro.responseWriter.WriteRenderedResponse(renderCtx, body, statusCode, redirectLocation, reservation.ServiceID, renderResult.Headers); err != nil {
 		return nil, err
 	}
+	ro.cacheCoord.recordServedEncoding(metrics.ServedPathFresh, stored.algorithmLabel(), body.ContentEncoding)
 
 	// Determine error type based on render result and origin status code
 	errorType := renderResult.ErrorType
@@ -832,7 +838,7 @@ func (ro *RenderOrchestrator) serveFromCache(renderCtx *edgectx.RenderContext, c
 		zap.Duration("cache_age", time.Since(cacheEntry.CreatedAt)),
 		zap.String("source", cacheEntry.Source))
 
-	cacheResp, err := ro.cacheCoord.GetCacheFileForServing(cacheEntry, renderCtx.Logger)
+	cacheResp, err := ro.cacheCoord.GetCacheFileForServing(cacheEntry, requestAcceptEncoding(renderCtx), renderCtx.Logger)
 	if err != nil {
 		renderCtx.Logger.Error("Failed to prepare cache file",
 			zap.String("source", cacheEntry.Source),
@@ -846,8 +852,7 @@ func (ro *RenderOrchestrator) serveFromCache(renderCtx *edgectx.RenderContext, c
 			zap.Error(err))
 		return nil, fmt.Errorf("failed to serve cache file: %w", err)
 	}
-
-	// TODO: Cache hit metrics will be handled by ClickHouse integration
+	ro.cacheCoord.recordServedEncoding(metrics.ServedPathHit, cache.DetectAlgorithmFromPath(cacheEntry.FilePath), cacheResp.ContentEncoding)
 
 	duration := time.Since(startTime)
 	return &RenderResult{
@@ -916,38 +921,7 @@ func (ro *RenderOrchestrator) tryPullFromRemoteSmartly(
 			zap.Int("remote_replicas", len(egIDs)),
 			zap.Bool("is_bypass_cache", isBypassCache))
 
-		content, pulled := ro.cacheCoord.PullFromRemoteToMemory(renderCtx, metadata)
-		if !pulled {
-			return nil, false
-		}
-
-		cacheResp := ro.cacheCoord.GetCacheResponseFromMemory(metadata, content)
-
-		err := ro.responseWriter.WriteCacheResponse(renderCtx, metadata, cacheResp)
-
-		if err != nil {
-			renderCtx.Logger.Error("Failed to serve pulled cache from memory", zap.Error(err))
-			return nil, false
-		}
-
-		renderCtx.Logger.Info("Successfully pulled to memory and served (proxy mode)",
-			zap.Int("content_size", len(content)),
-			zap.Duration("duration", time.Since(startTime)))
-
-		source := ServedFromCache
-		if isBypassCache {
-			source = ServedFromBypassCache
-		}
-
-		return &RenderResult{
-			Source:      source,
-			Duration:    time.Since(startTime),
-			BytesServed: int64(len(content)),
-			StatusCode:  metadata.StatusCode,
-			CacheAge:    time.Since(metadata.CreatedAt),
-			PageSEO:     pageSEOFromCacheMetadata(metadata),
-			RedirectTo:  redirectLocationFromMetadata(metadata),
-		}, true
+		return ro.servePulledToMemory(renderCtx, metadata, startTime)
 	}
 
 	// replicate_on_pull: true - decide based on hash distribution
@@ -995,39 +969,54 @@ func (ro *RenderOrchestrator) tryPullFromRemoteSmartly(
 			zap.Int("replicas", len(egIDs)),
 			zap.Bool("is_bypass_cache", isBypassCache))
 
-		content, pulled := ro.cacheCoord.PullFromRemoteToMemory(renderCtx, metadata)
-		if !pulled {
-			return nil, false
-		}
-
-		cacheResp := ro.cacheCoord.GetCacheResponseFromMemory(metadata, content)
-
-		err := ro.responseWriter.WriteCacheResponse(renderCtx, metadata, cacheResp)
-
-		if err != nil {
-			renderCtx.Logger.Error("Failed to serve pulled cache from memory", zap.Error(err))
-			return nil, false
-		}
-
-		renderCtx.Logger.Info("Successfully pulled to memory and served (non-target EG, no storage)",
-			zap.Int("content_size", len(content)),
-			zap.Duration("duration", time.Since(startTime)))
-
-		source := ServedFromCache
-		if isBypassCache {
-			source = ServedFromBypassCache
-		}
-
-		return &RenderResult{
-			Source:      source,
-			Duration:    time.Since(startTime),
-			BytesServed: int64(len(content)),
-			StatusCode:  metadata.StatusCode,
-			CacheAge:    time.Since(metadata.CreatedAt),
-			PageSEO:     pageSEOFromCacheMetadata(metadata),
-			RedirectTo:  redirectLocationFromMetadata(metadata),
-		}, true
+		return ro.servePulledToMemory(renderCtx, metadata, startTime)
 	}
+}
+
+// servePulledToMemory serves a peer's entry without storing it; false on a pull or decode failure.
+func (ro *RenderOrchestrator) servePulledToMemory(
+	renderCtx *edgectx.RenderContext,
+	metadata *cache.CacheMetadata,
+	startTime time.Time,
+) (*RenderResult, bool) {
+	content, pulled := ro.cacheCoord.PullFromRemoteToMemory(renderCtx, metadata)
+	if !pulled {
+		return nil, false
+	}
+
+	cacheResp, err := ro.cacheCoord.GetCacheResponseFromMemory(metadata, content, requestAcceptEncoding(renderCtx))
+	if err != nil {
+		renderCtx.Logger.Warn("Pulled cache failed to decode or has the wrong size, not serving it",
+			zap.String("cache_key", renderCtx.CacheKey.String()),
+			zap.String("file_path", metadata.FilePath),
+			zap.Error(err))
+		return nil, false
+	}
+
+	if err := ro.responseWriter.WriteCacheResponse(renderCtx, metadata, cacheResp); err != nil {
+		renderCtx.Logger.Error("Failed to serve pulled cache from memory", zap.Error(err))
+		return nil, false
+	}
+	ro.cacheCoord.recordServedEncoding(metrics.ServedPathHit, cache.DetectAlgorithmFromPath(metadata.FilePath), cacheResp.ContentEncoding)
+
+	renderCtx.Logger.Info("Successfully pulled to memory and served",
+		zap.Int("disk_size", len(content)),
+		zap.Duration("duration", time.Since(startTime)))
+
+	source := ServedFromCache
+	if metadata.Source == cache.SourceBypass {
+		source = ServedFromBypassCache
+	}
+
+	return &RenderResult{
+		Source:      source,
+		Duration:    time.Since(startTime),
+		BytesServed: metadata.Size,
+		StatusCode:  metadata.StatusCode,
+		CacheAge:    time.Since(metadata.CreatedAt),
+		PageSEO:     pageSEOFromCacheMetadata(metadata),
+		RedirectTo:  redirectLocationFromMetadata(metadata),
+	}, true
 }
 
 // handleCacheAvailableAfterWait handles cache serving after lock wait completes
@@ -1131,7 +1120,7 @@ func (ro *RenderOrchestrator) serveOverride(
 	}
 
 	if params.cacheEnabled && params.cacheTTL > 0 {
-		if err := ro.cacheCoord.SaveCache(
+		if _, err := ro.cacheCoord.SaveCache(
 			renderCtx, nil, override.StatusCode, overrideHeaders,
 			params.cacheSource, params.cacheTTL, params.staleTTL,
 			false, indexStatus, "",
@@ -1279,8 +1268,10 @@ func (ro *RenderOrchestrator) serveBypass(renderCtx *edgectx.RenderContext, reas
 	}
 
 	// 3. SAVE TO CACHE if all preconditions are met
+	var stored StoredBody
 	if canSave, reason := ro.cacheCoord.CanSaveBypassCache(renderCtx, bypassResp.StatusCode, bypassResp.ContentType); canSave {
-		if err := ro.cacheCoord.SaveBypassCache(renderCtx, bypassResp, pageSEO); err != nil {
+		var err error
+		if stored, err = ro.cacheCoord.SaveBypassCache(renderCtx, bypassResp, pageSEO); err != nil {
 			renderCtx.Logger.Error("Failed to save bypass response to cache", zap.Error(err))
 		}
 	} else if renderCtx.ResolvedConfig.Bypass.Cache.Enabled {
@@ -1291,9 +1282,11 @@ func (ro *RenderOrchestrator) serveBypass(renderCtx *edgectx.RenderContext, reas
 	}
 
 	// 4. SERVE RESPONSE to client
-	if err := ro.responseWriter.WriteBypassResponse(renderCtx, bypassResp); err != nil {
+	body := ro.cacheCoord.FreshVariant(requestAcceptEncoding(renderCtx), bypassResp.Body, stored)
+	if err := ro.responseWriter.WriteBypassResponse(renderCtx, bypassResp, body); err != nil {
 		return nil, err
 	}
+	ro.cacheCoord.recordServedEncoding(metrics.ServedPathFresh, stored.algorithmLabel(), body.ContentEncoding)
 
 	duration := time.Since(startTime)
 	redirectTo := RedirectTarget(bypassResp.StatusCode, LocationHeaderValue(bypassResp.Headers))

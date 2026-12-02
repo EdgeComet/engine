@@ -596,6 +596,11 @@ func (te *TestEnvironment) RequestRenderWithHARValue(targetURL string, harValue 
 
 // RequestRenderWithAPIKey makes a render request with a specific API key
 func (te *TestEnvironment) RequestRenderWithAPIKey(targetURL string, apiKey string) *TestResponse {
+	return te.RequestRenderAt(te.Config.EGBaseURL(), targetURL, apiKey)
+}
+
+// RequestRenderAt makes a render request to the Edge Gateway at egBaseURL
+func (te *TestEnvironment) RequestRenderAt(egBaseURL, targetURL, apiKey string) *TestResponse {
 	// Build the full URL for the test page
 	// The Edge Gateway needs to know which upstream URL to fetch
 	var fullTargetURL string
@@ -609,7 +614,7 @@ func (te *TestEnvironment) RequestRenderWithAPIKey(targetURL string, apiKey stri
 	egPath := "/render?url=" + url.QueryEscape(fullTargetURL)
 
 	// Create the request to Edge Gateway
-	req, err := http.NewRequest("GET", te.Config.EGBaseURL()+egPath, nil)
+	req, err := http.NewRequest("GET", egBaseURL+egPath, nil)
 	if err != nil {
 		return &TestResponse{Error: err}
 	}

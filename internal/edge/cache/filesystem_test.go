@@ -24,6 +24,17 @@ func newTestFilesystemCache() *FilesystemCache {
 	return NewFilesystemCache(logger)
 }
 
+// readDecoded reads a cache file the way the hit path does: stored bytes, then a decode by extension.
+func readDecoded(t *testing.T, fc *FilesystemCache, filePath string) []byte {
+	t.Helper()
+
+	stored, err := fc.ReadHTML(filePath)
+	require.NoError(t, err)
+	decoded, err := Decompress(stored, filePath)
+	require.NoError(t, err)
+	return decoded
+}
+
 func TestFilesystemCache_CompressWriteReadDecompress_Snappy(t *testing.T) {
 	dir := setupTestDir(t)
 	fc := newTestFilesystemCache()
@@ -47,8 +58,7 @@ func TestFilesystemCache_CompressWriteReadDecompress_Snappy(t *testing.T) {
 	assert.True(t, fc.FileExists(filePath))
 
 	// Read and decompress
-	decompressed, err := fc.ReadCompressed(filePath)
-	require.NoError(t, err)
+	decompressed := readDecoded(t, fc, filePath)
 	assert.Equal(t, original, decompressed)
 }
 
@@ -72,8 +82,7 @@ func TestFilesystemCache_CompressWriteReadDecompress_LZ4(t *testing.T) {
 	assert.Less(t, diskSize, int64(len(original)))
 
 	// Read and decompress
-	decompressed, err := fc.ReadCompressed(filePath)
-	require.NoError(t, err)
+	decompressed := readDecoded(t, fc, filePath)
 	assert.Equal(t, original, decompressed)
 }
 
@@ -96,8 +105,7 @@ func TestFilesystemCache_CompressWriteReadDecompress_None(t *testing.T) {
 	assert.Equal(t, int64(len(original)), diskSize, "no compression should have same size")
 
 	// Read (no decompression needed)
-	decompressed, err := fc.ReadCompressed(filePath)
-	require.NoError(t, err)
+	decompressed := readDecoded(t, fc, filePath)
 	assert.Equal(t, original, decompressed)
 }
 
@@ -123,12 +131,11 @@ func TestFilesystemCache_Compress_SmallContent(t *testing.T) {
 	assert.Equal(t, int64(len(original)), diskSize, "small content should not be compressed")
 
 	// Read back (no decompression needed for .html)
-	content, err := fc.ReadCompressed(filePath)
-	require.NoError(t, err)
+	content := readDecoded(t, fc, filePath)
 	assert.Equal(t, original, content)
 }
 
-func TestFilesystemCache_ReadCompressed_UncompressedHTML(t *testing.T) {
+func TestFilesystemCache_UncompressedHTMLReadsUnchanged(t *testing.T) {
 	dir := setupTestDir(t)
 	fc := newTestFilesystemCache()
 
@@ -139,27 +146,24 @@ func TestFilesystemCache_ReadCompressed_UncompressedHTML(t *testing.T) {
 	err := fc.WriteHTML(filePath, original)
 	require.NoError(t, err)
 
-	// ReadCompressed should return content as-is for .html files
-	content, err := fc.ReadCompressed(filePath)
-	require.NoError(t, err)
+	content := readDecoded(t, fc, filePath)
 	assert.Equal(t, original, content)
 }
 
-func TestFilesystemCache_ReadCompressed_DecompressionFailure(t *testing.T) {
+func TestFilesystemCache_CorruptSnappyFileFailsToDecode(t *testing.T) {
 	dir := setupTestDir(t)
 	fc := newTestFilesystemCache()
 
-	// Write garbage bytes to .snappy file
 	garbage := []byte("this is not valid snappy data")
 	filePath := filepath.Join(dir, "corrupt.html.snappy")
 
 	err := fc.WriteHTML(filePath, garbage)
 	require.NoError(t, err)
 
-	// ReadCompressed should return error
-	_, err = fc.ReadCompressed(filePath)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "decompression failed")
+	stored, err := fc.ReadHTML(filePath)
+	require.NoError(t, err)
+	_, err = Decompress(stored, filePath)
+	assert.ErrorIs(t, err, ErrDecompression)
 }
 
 func TestFilesystemCache_WriteHTML_CreatesDirectoryStructure(t *testing.T) {
@@ -205,13 +209,13 @@ func TestFilesystemCache_WriteHTML_AtomicWrite(t *testing.T) {
 	assert.True(t, fc.FileExists(filePath))
 }
 
-func TestFilesystemCache_ReadCompressed_FileNotFound(t *testing.T) {
+func TestFilesystemCache_ReadHTML_FileNotFound(t *testing.T) {
 	dir := setupTestDir(t)
 	fc := newTestFilesystemCache()
 
 	filePath := filepath.Join(dir, "nonexistent.html.snappy")
 
-	_, err := fc.ReadCompressed(filePath)
+	_, err := fc.ReadHTML(filePath)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "file not found")
 }

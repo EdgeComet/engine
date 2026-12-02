@@ -49,7 +49,7 @@ type ResolvedConfig struct {
 	RequestHeadersSet map[string]string
 	MatchedRuleID     string // Identifier of the matched URL rule (empty if no rule matched)
 	MatchedPattern    string // The URL pattern that matched (e.g., "/blog/*")
-	Compression       string // Storage compression algorithm: none, snappy, lz4
+	Compression       string // Storage compression algorithm: none, snappy, lz4, gzip
 }
 
 // ResolvedCacheConfig contains resolved cache configuration
@@ -195,10 +195,12 @@ func (r *ConfigResolver) resolve(matchedRule *types.URLRule, ruleIndex int) *Res
 	}
 
 	// Build resolved config based on action
+	// Compression is global-only and applies to every cache write, bypass included
 	resolved := &ResolvedConfig{
 		Action:         action,
 		MatchedRuleID:  ruleID,
 		MatchedPattern: matchedPattern,
+		Compression:    r.globalCompression,
 	}
 
 	// Resolve status configuration (for status actions)
@@ -283,9 +285,6 @@ func (r *ConfigResolver) resolveCacheConfig(resolved *ResolvedConfig, matchedRul
 			StaleTTL: nil,
 		}
 	}
-
-	// Compression: global-only setting from storage.compression
-	resolved.Compression = r.globalCompression
 
 	// Apply host-level overrides from host.Render.Cache
 	if r.host.Render.Cache != nil {

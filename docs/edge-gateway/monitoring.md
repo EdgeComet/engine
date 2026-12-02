@@ -47,6 +47,7 @@ All metrics use the `eg_` prefix and include labels for filtering by host, dimen
 | `eg_stale_cache_served_total` | counter | `host`, `dimension` | Total number of stale cache entries served when render fails. |
 | `eg_cached_redirect_ignored_total` | counter | `host` | Requests that ignored a cached redirect to their own URL because another path spelling produced it. See [URL normalization](./url-normalization#cached-redirects-to-the-same-url). |
 | `eg_cache_size_bytes` | gauge | — | Total size of cached content in bytes. |
+| `eg_cache_served_encoding_total` | counter | `path`, `stored`, `sent` | Response bodies by path (`hit`, `fresh`), stored format (`gzip`, `snappy`, `lz4`, `none`) and sent encoding (`gzip`, `identity`). See [Serving gzip entries as stored](./caching.md#serving-gzip-entries-as-stored). |
 
 ### Render service metrics
 

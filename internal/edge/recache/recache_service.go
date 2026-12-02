@@ -332,7 +332,7 @@ func (rs *RecacheService) saveToCache(
 	totalDuration time.Duration,
 ) error {
 	// Save to cache using cache coordinator (handles sharding)
-	if err := rs.cacheCoord.SaveRenderCache(renderCtx, renderResult, pageSEO); err != nil {
+	if _, err := rs.cacheCoord.SaveRenderCache(renderCtx, renderResult, pageSEO); err != nil {
 		return retryableFailure(types.ErrorTypeCacheWriteFailed, renderResult.StatusCode,
 			fmt.Sprintf("failed to save cache: %v", err)).withCause(err)
 	}
@@ -510,7 +510,7 @@ func (rs *RecacheService) processBypassRecache(ctx context.Context, url string, 
 		}
 	}
 
-	if err := rs.cacheCoord.SaveBypassCache(renderCtx, bypassResp, pageSEO); err != nil {
+	if _, err := rs.cacheCoord.SaveBypassCache(renderCtx, bypassResp, pageSEO); err != nil {
 		return retryableFailure(types.ErrorTypeCacheWriteFailed, bypassResp.StatusCode,
 			fmt.Sprintf("failed to save bypass cache: %v", err)).withCause(err)
 	}

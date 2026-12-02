@@ -170,6 +170,7 @@ func main() {
 		redisClient,
 		configManager,
 		shardingManager,
+		cfg.Storage.ServeEncoded,
 		egLogger,
 	)
 
@@ -189,7 +190,7 @@ func main() {
 	}
 
 	// Initialize recache service
-	cacheCoord := orchestrator.NewCacheCoordinator(metadataStore, fsCache, cacheService, shardingManager, metricsCollector, egLogger)
+	cacheCoord := orchestrator.NewCacheCoordinator(metadataStore, fsCache, cacheService, shardingManager, metricsCollector, cfg.Storage.ServeEncoded, egLogger)
 	recacheService := recache.NewRecacheService(configManager, cacheCoord, bypassService, redisClient, rsClient, metadataStore, eventEmitter, cfg.EgID, egLogger)
 
 	// Create internal server and register endpoints

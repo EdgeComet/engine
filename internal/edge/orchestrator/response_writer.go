@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"time"
@@ -15,6 +16,12 @@ import (
 	"github.com/edgecomet/engine/pkg/types"
 )
 
+const (
+	weakETagPrefix  = "W/"
+	varyWildcard    = "*"
+	varyValueJoiner = ", "
+)
+
 // ResponseWriter handles all HTTP response writing operations
 // Pure HTTP writing with no business logic or metrics
 type ResponseWriter struct {
@@ -27,11 +34,12 @@ func NewResponseWriter() *ResponseWriter {
 }
 
 // WriteRenderedResponse writes freshly rendered content to HTTP response
-func (rw *ResponseWriter) WriteRenderedResponse(renderCtx *edgectx.RenderContext, html []byte, statusCode int, redirectLocation string, serviceID string, headers map[string][]string) error {
+func (rw *ResponseWriter) WriteRenderedResponse(renderCtx *edgectx.RenderContext, body cache.Variant, statusCode int, redirectLocation string, serviceID string, headers map[string][]string) error {
 	renderCtx.Logger.Info("Serving rendered content",
 		zap.String("service_id", serviceID),
 		zap.Int("status_code", statusCode),
-		zap.Int("content_size", len(html)))
+		zap.Int("content_size", len(body.Body)),
+		zap.String("content_encoding", body.ContentEncoding))
 
 	// Set actual status code from rendered page
 	renderCtx.HTTPCtx.Response.SetStatusCode(statusCode)
@@ -45,7 +53,7 @@ func (rw *ResponseWriter) WriteRenderedResponse(renderCtx *edgectx.RenderContext
 	filteredHeaders := FilterHeaders(headers, renderCtx.ResolvedConfig.SafeResponseHeaders, statusCode, false)
 	for name, values := range filteredHeaders {
 		// Skip Location as it is handled explicitly above using redirectLocation
-		if strings.EqualFold(name, "Location") {
+		if strings.EqualFold(name, "Location") || isContentLength(name) {
 			continue
 		}
 		for _, value := range values {
@@ -56,17 +64,14 @@ func (rw *ResponseWriter) WriteRenderedResponse(renderCtx *edgectx.RenderContext
 	// Set response headers
 	renderCtx.HTTPCtx.Response.Header.Set("Content-Type", "text/html; charset=utf-8")
 	renderCtx.HTTPCtx.Response.Header.Set(types.HeaderSource, types.SourceRender)
-	renderCtx.HTTPCtx.Response.Header.SetContentLength(len(html))
 	rw.setMatchedRuleHeader(renderCtx)
-
-	// Serve the content
-	renderCtx.HTTPCtx.Response.SetBody(html)
+	rw.writeBody(&renderCtx.HTTPCtx.Response, body)
 
 	return nil
 }
 
-// WriteBypassResponse writes the bypass response to the HTTP context
-func (rw *ResponseWriter) WriteBypassResponse(renderCtx *edgectx.RenderContext, bypassResp *bypass.BypassResponse) error {
+// WriteBypassResponse writes the bypass response to the HTTP context; body is bypassResp.Body or its stored gzip bytes.
+func (rw *ResponseWriter) WriteBypassResponse(renderCtx *edgectx.RenderContext, bypassResp *bypass.BypassResponse, body cache.Variant) error {
 	// Set status code
 	renderCtx.HTTPCtx.Response.SetStatusCode(bypassResp.StatusCode)
 
@@ -89,7 +94,7 @@ func (rw *ResponseWriter) WriteBypassResponse(renderCtx *edgectx.RenderContext, 
 	filteredHeaders := FilterHeaders(bypassResp.Headers, renderCtx.ResolvedConfig.SafeResponseHeaders, bypassResp.StatusCode, false)
 	for name, values := range filteredHeaders {
 		// Skip Location as it is handled explicitly above
-		if strings.EqualFold(name, "Location") {
+		if strings.EqualFold(name, "Location") || isContentLength(name) {
 			continue
 		}
 		for _, value := range values {
@@ -97,11 +102,7 @@ func (rw *ResponseWriter) WriteBypassResponse(renderCtx *edgectx.RenderContext, 
 		}
 	}
 
-	// Set content length
-	renderCtx.HTTPCtx.Response.Header.SetContentLength(len(bypassResp.Body))
-
-	// Set body
-	renderCtx.HTTPCtx.Response.SetBody(bypassResp.Body)
+	rw.writeBody(&renderCtx.HTTPCtx.Response, body)
 
 	return nil
 }
@@ -135,7 +136,7 @@ func (rw *ResponseWriter) WriteCacheResponse(renderCtx *edgectx.RenderContext, c
 	for name, values := range filteredHeaders {
 		// Mirrors the fresh-render path: Location belongs only on a 3xx. Entries written
 		// before the save-side gate still carry one on a 200, so drop it at serve time too.
-		if !servesLocation && strings.EqualFold(name, "Location") {
+		if (!servesLocation && strings.EqualFold(name, "Location")) || isContentLength(name) {
 			continue
 		}
 		for _, value := range values {
@@ -145,13 +146,12 @@ func (rw *ResponseWriter) WriteCacheResponse(renderCtx *edgectx.RenderContext, c
 
 	// Serve based on response type
 	if cacheResp.IsMemoryBased() {
-		// Memory-based serving: content in memory
-		renderCtx.HTTPCtx.Response.Header.SetContentLength(len(cacheResp.Content))
-		renderCtx.HTTPCtx.Response.SetBody(cacheResp.Content)
+		rw.writeBody(&renderCtx.HTTPCtx.Response, cacheResp.Variant)
 
 		renderCtx.Logger.Debug("Served cache from memory",
 			zap.String("source", cacheEntry.Source),
-			zap.Int("content_size", len(cacheResp.Content)))
+			zap.Int("content_size", len(cacheResp.Body)),
+			zap.String("content_encoding", cacheResp.ContentEncoding))
 
 		return nil
 	} else if cacheResp.IsFileBased() {
@@ -191,7 +191,7 @@ func (rw *ResponseWriter) WriteCachedMetadataResponse(renderCtx *edgectx.RenderC
 	// Serve other headers from cache (re-filter against current config for security)
 	filteredHeaders := FilterHeaders(cacheEntry.Headers, renderCtx.ResolvedConfig.SafeResponseHeaders, cacheEntry.StatusCode, false)
 	for name, values := range filteredHeaders {
-		if strings.EqualFold(name, "Location") {
+		if strings.EqualFold(name, "Location") || isContentLength(name) {
 			continue
 		}
 		for _, value := range values {
@@ -261,6 +261,53 @@ func (rw *ResponseWriter) WriteStatusResponse(renderCtx *edgectx.RenderContext, 
 	}
 
 	return nil
+}
+
+// writeBody sets the body, Content-Length, Content-Encoding, the Vary append and, when encoded, a weak ETag.
+func (rw *ResponseWriter) writeBody(resp *fasthttp.Response, body cache.Variant) {
+	if body.ContentEncoding != "" {
+		resp.Header.SetContentEncoding(body.ContentEncoding)
+		weakenETag(&resp.Header)
+	}
+	if body.VaryAcceptEncoding {
+		appendVary(&resp.Header, fasthttp.HeaderAcceptEncoding)
+	}
+	resp.Header.SetContentLength(len(body.Body))
+	resp.SetBody(body.Body)
+}
+
+// isContentLength reports Content-Length, which the writers always set from the body they send.
+func isContentLength(name string) bool {
+	return strings.EqualFold(name, fasthttp.HeaderContentLength)
+}
+
+// weakenETag marks a strong ETag weak: the encoded bytes differ from the identity body it names.
+func weakenETag(header *fasthttp.ResponseHeader) {
+	etag := header.Peek(fasthttp.HeaderETag)
+	if len(etag) == 0 || bytes.HasPrefix(etag, []byte(weakETagPrefix)) {
+		return
+	}
+	header.Set(fasthttp.HeaderETag, weakETagPrefix+string(etag))
+}
+
+// appendVary adds field to Vary as one combined line; a value that lists it or "*" is kept.
+func appendVary(header *fasthttp.ResponseHeader, field string) {
+	var listed []string
+	for _, value := range header.PeekAll(fasthttp.HeaderVary) {
+		for _, token := range bytes.Split(value, []byte{','}) {
+			token = bytes.TrimSpace(token)
+			if bytes.Equal(token, []byte(varyWildcard)) || bytes.EqualFold(token, []byte(field)) {
+				return
+			}
+			if len(token) > 0 {
+				listed = append(listed, string(token))
+			}
+		}
+	}
+
+	// Set replaces only the first Vary line, so every line goes before the combined one is set.
+	header.Del(fasthttp.HeaderVary)
+	header.Set(fasthttp.HeaderVary, strings.Join(append(listed, field), varyValueJoiner))
 }
 
 // setCacheHeaders sets the cache response headers: EC-Source (fresh vs stale per

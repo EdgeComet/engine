@@ -15,9 +15,9 @@ const (
 	// exposes. All of them are read off the struct the extractor produced, so a line
 	// carrying the page's real title proves that extraction output survived every hop
 	// into the emitted event.
-	EventLogTemplate = "{request_id}\t{event_type}\t{url}\t{title}\t{index_status}\t{page_minhash}"
+	EventLogTemplate = "{request_id}\t{event_type}\t{url}\t{title}\t{index_status}\t{page_minhash}\t{page_size}"
 
-	eventLogFieldCount = 6
+	eventLogFieldCount = 7
 
 	eventLogRequestIDField   = 0
 	eventLogEventTypeField   = 1
@@ -25,6 +25,7 @@ const (
 	eventLogTitleField       = 3
 	eventLogIndexStatusField = 4
 	eventLogMinHashField     = 5
+	eventLogPageSizeField    = 6
 
 	// emptyFieldMarker is what the template formatter writes for an empty string.
 	emptyFieldMarker = "-"
@@ -39,6 +40,9 @@ const (
 
 	minHashValueBase    = 10
 	minHashValueBitSize = 64
+
+	pageSizeBase    = 10
+	pageSizeBitSize = 64
 )
 
 // EventLogEntry is one parsed line of the request event log.
@@ -49,6 +53,7 @@ type EventLogEntry struct {
 	Title       string
 	IndexStatus int
 	PageMinHash []uint64
+	PageSize    int64
 }
 
 // EventLogPath returns the request event log location for a test run.
@@ -124,6 +129,11 @@ func parseEventLogLine(line string) (EventLogEntry, bool) {
 		return EventLogEntry{}, false
 	}
 
+	pageSize, err := strconv.ParseInt(fields[eventLogPageSizeField], pageSizeBase, pageSizeBitSize)
+	if err != nil {
+		return EventLogEntry{}, false
+	}
+
 	return EventLogEntry{
 		RequestID:   unquoteEventField(fields[eventLogRequestIDField]),
 		EventType:   unquoteEventField(fields[eventLogEventTypeField]),
@@ -131,6 +141,7 @@ func parseEventLogLine(line string) (EventLogEntry, bool) {
 		Title:       unquoteEventField(fields[eventLogTitleField]),
 		IndexStatus: indexStatus,
 		PageMinHash: minHash,
+		PageSize:    pageSize,
 	}, true
 }
 

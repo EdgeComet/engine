@@ -217,7 +217,7 @@ func stampRenderRecacheService(t *testing.T, response types.RenderResponse) (*Re
 			Render:     types.RenderConfig{Timeout: types.Duration(stampRenderTimeout)},
 			Dimensions: map[string]types.Dimension{stampDimension: {ID: 0, Width: 1920, Height: 1080}},
 		}}},
-		cacheCoord:    orchestrator.NewCacheCoordinator(metadataStore, fsCache, cacheService, localShardingManager{}, nil, logger),
+		cacheCoord:    orchestrator.NewCacheCoordinator(metadataStore, fsCache, cacheService, localShardingManager{}, nil, false, logger),
 		bypassSvc:     stampBypassService(),
 		tabSelector:   registry.NewTabSelector(redisClient, logger),
 		rsClient:      rsclient.NewRSClient(logger),

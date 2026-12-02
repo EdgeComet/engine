@@ -49,7 +49,7 @@ func fetchURLService(t *testing.T) (*RecacheService, *miniredis.Miniredis) {
 	cacheService := cache.NewCacheService(metadataStore, fsCache, logger)
 
 	return &RecacheService{
-		cacheCoord:    orchestrator.NewCacheCoordinator(metadataStore, fsCache, cacheService, localShardingManager{}, nil, logger),
+		cacheCoord:    orchestrator.NewCacheCoordinator(metadataStore, fsCache, cacheService, localShardingManager{}, nil, false, logger),
 		metadataStore: metadataStore,
 		logger:        logger,
 	}, mr

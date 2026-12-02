@@ -2,7 +2,11 @@ package cache
 
 import (
 	"bytes"
+	stdgzip "compress/gzip"
+	"fmt"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -199,6 +203,7 @@ func TestGetCompressionExt(t *testing.T) {
 	}{
 		{types.CompressionSnappy, types.ExtSnappy},
 		{types.CompressionLZ4, types.ExtLZ4},
+		{types.CompressionGzip, types.ExtGzip},
 		{types.CompressionNone, ""},
 		{"", ""},
 		{"unknown", ""},
@@ -220,13 +225,17 @@ func TestDetectAlgorithmFromPath(t *testing.T) {
 	}{
 		{"test.html.snappy", types.CompressionSnappy},
 		{"test.html.lz4", types.CompressionLZ4},
+		{"test.html.gz", types.CompressionGzip},
 		{"test.html", types.CompressionNone},
 		{"/path/to/cache/1/2025/01/06/hash_d1.html.snappy", types.CompressionSnappy},
+		{"/path/to/cache/1/2025/01/06/hash_d1.html.gz", types.CompressionGzip},
+		{"test.html.gzip", types.CompressionNone},
 		{"/path/to/cache/1/2025/01/06/hash_d1.html.lz4", types.CompressionLZ4},
 		{"/path/to/cache/1/2025/01/06/hash_d1.html", types.CompressionNone},
 		{"", types.CompressionNone},
 		{".snappy", types.CompressionSnappy},
 		{".lz4", types.CompressionLZ4},
+		{".gz", types.CompressionGzip},
 	}
 
 	for _, tt := range tests {
@@ -245,6 +254,7 @@ func TestIsCompressed(t *testing.T) {
 	}{
 		{"test.html.snappy", true},
 		{"test.html.lz4", true},
+		{"test.html.gz", true},
 		{"test.html", false},
 		{"/path/to/file.snappy", true},
 		{"/path/to/file.lz4", true},
@@ -252,6 +262,7 @@ func TestIsCompressed(t *testing.T) {
 		{"", false},
 		{"snappy", false}, // Not a suffix
 		{"lz4", false},    // Not a suffix
+		{"test.html.br", false},
 	}
 
 	for _, tt := range tests {
@@ -313,4 +324,158 @@ func TestCompressRealHTMLContent(t *testing.T) {
 	decompressed, err := Decompress(compressed, "page.html.snappy")
 	require.NoError(t, err)
 	assert.True(t, bytes.Equal(original, decompressed))
+}
+
+func TestCompressDecompressRoundTripGzip(t *testing.T) {
+	original := generateTestContent(2000)
+
+	compressed, ext, err := Compress(original, types.CompressionGzip)
+	require.NoError(t, err)
+	assert.Equal(t, types.ExtGzip, ext)
+	assert.Less(t, len(compressed), len(original))
+
+	decompressed, err := Decompress(compressed, "test.html"+ext)
+	require.NoError(t, err)
+	assert.Equal(t, original, decompressed)
+}
+
+// Stored gzip bytes are meant to go to clients unchanged, so any standard decoder must read them.
+func TestCompressGzipIsStandardGzip(t *testing.T) {
+	original := generateTestContent(4096)
+
+	compressed, _, err := Compress(original, types.CompressionGzip)
+	require.NoError(t, err)
+
+	zr, err := stdgzip.NewReader(bytes.NewReader(compressed))
+	require.NoError(t, err)
+	decoded, err := io.ReadAll(zr)
+	require.NoError(t, err)
+	assert.Equal(t, original, decoded)
+}
+
+func TestCompressGzipBelowThresholdStaysRaw(t *testing.T) {
+	original := generateTestContent(types.CompressionMinSize - 1)
+
+	compressed, ext, err := Compress(original, types.CompressionGzip)
+	require.NoError(t, err)
+	assert.Empty(t, ext)
+	assert.Equal(t, original, compressed)
+}
+
+func TestDecompressCorruptedReturnsErrDecompression(t *testing.T) {
+	gzipped, _, err := Compress(generateTestContent(4096), types.CompressionGzip)
+	require.NoError(t, err)
+	flipped := bytes.Clone(gzipped)
+	flipped[len(flipped)/2] ^= 0xff
+
+	tests := []struct {
+		name    string
+		content []byte
+		path    string
+	}{
+		{"not gzip at all", []byte("this is not valid gzip data"), "test.html.gz"},
+		{"truncated gzip", gzipped[:len(gzipped)/2], "test.html.gz"},
+		{"gzip with a flipped byte", flipped, "test.html.gz"},
+		{"empty gzip", []byte{}, "test.html.gz"},
+		{"corrupted snappy", []byte("this is not valid snappy data"), "test.html.snappy"},
+		{"corrupted lz4", []byte("this is not valid lz4 data"), "test.html.lz4"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := Decompress(tt.content, tt.path)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrDecompression)
+			assert.Contains(t, err.Error(), DetectAlgorithmFromPath(tt.path))
+		})
+	}
+}
+
+// A gzip header without its trailer fails, so a short file is never served as a page.
+func TestDecompressGzipMissingTrailer(t *testing.T) {
+	gzipped, _, err := Compress(generateTestContent(4096), types.CompressionGzip)
+	require.NoError(t, err)
+
+	_, err = Decompress(gzipped[:len(gzipped)-1], "test.html.gz")
+	assert.ErrorIs(t, err, ErrDecompression)
+}
+
+func TestDecompressUnknownExtensionUnchanged(t *testing.T) {
+	gzipped, _, err := Compress(generateTestContent(4096), types.CompressionGzip)
+	require.NoError(t, err)
+
+	for _, path := range []string{"test.html.br", "test.html.zst", "test.html.gzip", "test.html"} {
+		t.Run(path, func(t *testing.T) {
+			result, err := Decompress(gzipped, path)
+			require.NoError(t, err)
+			assert.Equal(t, gzipped, result)
+		})
+	}
+}
+
+func TestCompressionCodecsHaveCodecFuncs(t *testing.T) {
+	original := generateTestContent(4096)
+
+	for _, codec := range types.CompressionCodecs {
+		t.Run(codec.Algorithm, func(t *testing.T) {
+			require.Contains(t, codecs, codec.Algorithm)
+
+			compressed, ext, err := Compress(original, codec.Algorithm)
+			require.NoError(t, err)
+			assert.Equal(t, codec.Ext, ext)
+			assert.Equal(t, codec.Algorithm, DetectAlgorithmFromPath("page.html"+ext))
+
+			decompressed, err := Decompress(compressed, "page.html"+ext)
+			require.NoError(t, err)
+			assert.Equal(t, original, decompressed)
+		})
+	}
+	assert.Len(t, codecs, len(types.CompressionCodecs))
+}
+
+func TestCompressionCodecExtensionsAreNotSuffixesOfEachOther(t *testing.T) {
+	for _, a := range types.CompressionCodecs {
+		for _, b := range types.CompressionCodecs {
+			if a.Algorithm != b.Algorithm {
+				assert.False(t, strings.HasSuffix(a.Ext, b.Ext), "%s ends with %s", a.Ext, b.Ext)
+			}
+		}
+	}
+}
+
+// Writers and readers are pooled; concurrent use must not mix streams.
+func TestGzipConcurrentRoundTrips(t *testing.T) {
+	const workers = 8
+	const rounds = 20
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r := range rounds {
+				original := []byte(strings.Repeat(fmt.Sprintf("<p>worker %d round %d</p>", w, r), 100))
+				compressed, ext, err := Compress(original, types.CompressionGzip)
+				if err != nil {
+					errs <- err
+					return
+				}
+				decoded, err := Decompress(compressed, "page.html"+ext)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !bytes.Equal(original, decoded) {
+					errs <- fmt.Errorf("worker %d round %d: round trip changed the content", w, r)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
 }

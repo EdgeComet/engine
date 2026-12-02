@@ -547,6 +547,9 @@ func (ts *TestServer) Start() error {
 				"message":   fmt.Sprintf("Bypass test endpoint - status %d", statusCode),
 				"query":     r.URL.RawQuery,
 			}
+			if padding := paddingFor(r); padding != "" {
+				responseData[paddingField] = padding
+			}
 			json.NewEncoder(w).Encode(responseData)
 		}
 	})
@@ -689,6 +692,9 @@ func (ts *TestServer) Start() error {
 </body>
 </html>`, statusCode, timestamp, requestID, r.URL.Path, statusCode)
 
+			if padding := paddingFor(r); padding != "" {
+				html = strings.Replace(html, "</body>", "<p id=\"padding\">"+padding+"</p>\n</body>", 1)
+			}
 			w.Write([]byte(html))
 		}
 	})
@@ -745,6 +751,9 @@ func (ts *TestServer) Start() error {
 				"timestamp": time.Now().Unix(),
 				"message":   fmt.Sprintf("Bypass stale test endpoint - status %d", statusCode),
 				"query":     r.URL.RawQuery,
+			}
+			if padding := paddingFor(r); padding != "" {
+				responseData[paddingField] = padding
 			}
 			json.NewEncoder(w).Encode(responseData)
 		}
@@ -923,6 +932,12 @@ func (ts *TestServer) Start() error {
 	mux.HandleFunc("/compression-test/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
+		if vary := r.URL.Query().Get(VaryQueryParam); vary != "" {
+			w.Header().Set("Vary", vary)
+		}
+		if etag := r.URL.Query().Get(ETagQueryParam); etag != "" {
+			w.Header().Set("ETag", `"`+etag+`"`)
+		}
 		w.WriteHeader(http.StatusOK)
 
 		path := r.URL.Path

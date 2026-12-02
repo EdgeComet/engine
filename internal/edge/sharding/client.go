@@ -168,8 +168,8 @@ func (c *FastHTTPClient) Pull(ctx context.Context, targetEgID string, req *PullR
 		}
 	}
 
-	// Read HTML content from body (zero-copy)
-	htmlContent := httpResp.Body()
+	// Copied: the deferred ReleaseResponse returns the body buffer to a pool shared with other responses
+	htmlContent := append([]byte(nil), httpResp.Body()...)
 
 	c.logger.Info("PULL completed",
 		zap.String("peer", url),

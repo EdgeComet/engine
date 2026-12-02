@@ -59,8 +59,7 @@ func (fc *FilesystemCache) WriteHTML(filePath string, htmlContent []byte) error 
 	return nil
 }
 
-// ReadHTML reads HTML content from the filesystem
-// This is primarily for debugging/validation as cache serving uses SendFile
+// ReadHTML reads a cache file's stored bytes; compressed hits are served from this read
 func (fc *FilesystemCache) ReadHTML(filePath string) ([]byte, error) {
 	content, err := os.ReadFile(filePath)
 	if err != nil {
@@ -78,38 +77,6 @@ func (fc *FilesystemCache) ReadHTML(filePath string) ([]byte, error) {
 		zap.Int("size_bytes", len(content)))
 
 	return content, nil
-}
-
-// ReadCompressed reads content from disk and decompresses based on file extension.
-// Returns decompressed content or error.
-func (fc *FilesystemCache) ReadCompressed(filePath string) ([]byte, error) {
-	// Read raw bytes from disk
-	content, err := os.ReadFile(filePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("file not found %s: %w", filePath, err)
-		}
-		fc.logger.Error("Failed to read file",
-			zap.String("file_path", filePath),
-			zap.Error(err))
-		return nil, fmt.Errorf("failed to read file: %w", err)
-	}
-
-	// Decompress based on file extension
-	decompressed, err := Decompress(content, filePath)
-	if err != nil {
-		fc.logger.Error("Failed to decompress content",
-			zap.String("file_path", filePath),
-			zap.Error(err))
-		return nil, fmt.Errorf("decompression failed: %w", err)
-	}
-
-	fc.logger.Debug("Compressed file read successfully",
-		zap.String("file_path", filePath),
-		zap.Int("disk_size", len(content)),
-		zap.Int("decompressed_size", len(decompressed)))
-
-	return decompressed, nil
 }
 
 // ensureDirectory creates the directory structure for the given file path

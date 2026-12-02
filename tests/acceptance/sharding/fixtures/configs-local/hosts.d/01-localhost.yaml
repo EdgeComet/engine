@@ -71,6 +71,18 @@ hosts:
           push_on_render: true
           replicate_on_pull: true
 
+      # Compression proxy-mode tests (large content, no push, pulled to memory only)
+      - match: "/compression-test/proxy-mode/*"
+        action: "render"
+        render:
+          cache:
+            ttl: 5m
+          events:
+            wait_for: "networkIdle"
+        cache_sharding:
+          push_on_render: false
+          replicate_on_pull: false
+
       # Compression pull-only tests (large content, no push)
       - match: "/compression-pull-only/*"
         action: "render"

@@ -16,7 +16,10 @@ internal:
 
 storage:
   base_path: "cache/"
+  # none, snappy, lz4 or gzip. Select gzip only once every Edge Gateway and cache reader reads .gz files.
   compression: snappy
+  # Send .gz entries as stored to clients that accept gzip; check the CDN or proxy in front first.
+  serve_encoded: false
 
 render:
   cache:

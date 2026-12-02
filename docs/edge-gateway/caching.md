@@ -40,6 +40,68 @@ This date-based structure allows you to delete expired cache directories with `r
 
 The path uses the expiration date only, not the stale period. The cleanup worker handles stale TTL separately.
 
+A compressed file gets its format's extension appended, for example `{hash}_{dim}.html.gz`.
+
+### Compression
+
+Edge Gateway compresses each cache file when it writes it. `storage.compression` selects the format of new files:
+
+```yaml
+storage:
+  base_path: "cache/"
+  compression: snappy
+```
+
+| Value | Extension | Trade-off |
+|-------|-----------|-----------|
+| `snappy` | `.snappy` | The default. Fast to encode and decode. |
+| `lz4` | `.lz4` | Decodes faster than snappy; files are slightly larger. |
+| `gzip` | `.gz` | Level 6. On large HTML pages (545 KB on average) the files were about a quarter smaller than snappy's, and encoding took 3.4 ms against snappy's 1.3 ms. The encode runs once per write, before the render or bypass response goes out. |
+| `none` | none | Stores the page as it is. |
+
+Content under 1024 bytes is stored uncompressed whatever the setting.
+
+The extension, not the setting, tells Edge Gateway how to read a file. A new setting applies to new files only: existing entries keep their format and keep serving until they expire, so one cache can hold several formats at once. Hits serve decoded HTML unless `serve_encoded` is on (see below), and the `size` in an entry's metadata is the decoded size. The internal pull endpoint sends the stored file as it is, and the receiving Edge Gateway decodes it by its extension.
+
+#### Upgrading
+
+Versions without gzip support read a `.gz` file as uncompressed HTML and would serve the raw gzip bytes to bots. Before any configuration selects `gzip`, run a version with gzip support on every Edge Gateway of the cluster and on every other service that reads cache files or calls the internal pull endpoint. After that, do not roll a gateway back below that version until the last `.gz` entry has expired: the longest cache TTL plus stale TTL across your hosts, counted from the last gzip write.
+
+Once every reader runs a version with gzip support, `gzip` is the recommended format: smaller files on disk for about 2 ms more per write on a large page.
+
+#### Serving gzip entries as stored
+
+`storage.serve_encoded` sends a `.gz` entry to bots without decoding it:
+
+```yaml
+storage:
+  compression: gzip
+  serve_encoded: true
+```
+
+When it is on, a hit on a `.gz` entry goes out as follows:
+
+- A request whose `Accept-Encoding` accepts gzip (`gzip` or `*` with a q-value above 0) receives the stored file unchanged, with `Content-Encoding: gzip` and `Content-Length` set to the stored size.
+- Any other request (no header, `identity`, `gzip;q=0`) receives the decoded HTML.
+- Both responses carry `Vary: Accept-Encoding`. Edge Gateway appends it to a `Vary` value from the cached headers instead of replacing it.
+- A gzip response turns a strong `ETag` weak (`W/` prefix). The decoded response keeps it as it is.
+- `HEAD` returns the headers and `Content-Length` of the variant a `GET` would receive.
+
+The same rules apply to a render or bypass response that the request itself writes to the cache as a `.gz` file: it goes out as the gzip bytes just written, without a second encode. A response that is not written as `.gz` (an uncacheable status, a TTL of 0, a redirect, a body under 1024 bytes, another format, or a failed write) is sent as it came from the origin or the renderer.
+
+Entries in another format, and entries under 1024 bytes, have one representation: they are sent decoded and without `Vary`. The `size` in the metadata and `page_size` in events stay the decoded size whatever goes on the wire.
+
+Before sending gzip, Edge Gateway checks that the file's length equals the entry's `disk_size`. A file of another length is treated as a miss and counted in `cache_decompression_errors_total{algorithm="gzip"}`; its metadata is deleted unless a newer write has replaced it since the read, so the next request renders or fetches the page again. `eg_cache_served_encoding_total{path, stored, sent}` counts every body served from the cache (`path="hit"`) and every fresh render or bypass body (`path="fresh"`, `stored="none"` when nothing was written compressed) by stored format and sent encoding.
+
+The default is `false`: every response is decoded HTML without `Vary`. Turn it on after checking the CDN or proxy in front of Edge Gateway with `Accept-Encoding: gzip` and with `identity`. Two relay faults stay invisible while it is off and break pages once it is on:
+
+- the relay forwards the bot's `Accept-Encoding` but drops `Content-Encoding`, so the bot receives gzip bytes labelled as HTML;
+- the relay's HTTP client decodes the body itself and then copies `Content-Encoding` and `Content-Length` onto the decoded bytes.
+
+To turn it off, set `serve_encoded: false` and restart. Nothing in the cache changes.
+
+Every loader of `edge-gateway.yaml`, the cache daemon included, rejects unknown keys. Run a version that knows `serve_encoded` everywhere before adding the key, and remove it before rolling a service back below that version.
+
 ### Storage cleanup
 
 The cleanup worker periodically removes expired directories:
@@ -212,6 +274,7 @@ Complete cache configuration with all settings:
 ```yaml
 storage:
   base_path: "cache/"
+  compression: snappy
   cleanup:
     enabled: true
     interval: 1h

@@ -75,7 +75,9 @@ type RedisConfig struct {
 type GlobalStorageConfig struct {
 	BasePath    string         `yaml:"base_path"`
 	Cleanup     *CleanupConfig `yaml:"cleanup,omitempty"`
-	Compression string         `yaml:"compression,omitempty"` // Compression algorithm: none, snappy, lz4
+	Compression string         `yaml:"compression,omitempty"` // Compression algorithm: none, snappy, lz4, gzip
+	// ServeEncoded sends a gzip entry's stored bytes to clients that accept gzip.
+	ServeEncoded bool `yaml:"serve_encoded,omitempty"`
 }
 
 type CleanupConfig struct {

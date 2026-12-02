@@ -4726,3 +4726,41 @@ hosts:
 		})
 	}
 }
+
+func TestValidateStorageConfig_Compression(t *testing.T) {
+	tests := []struct {
+		compression string
+		valid       bool
+	}{
+		{"", true},
+		{types.CompressionNone, true},
+		{types.CompressionSnappy, true},
+		{types.CompressionLZ4, true},
+		{types.CompressionGzip, true},
+		{"brotli", false},
+		{"GZIP", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.compression, func(t *testing.T) {
+			cfg := &configtypes.EgConfig{
+				Storage: configtypes.GlobalStorageConfig{
+					BasePath:    t.TempDir(),
+					Compression: tt.compression,
+				},
+			}
+			collector := NewErrorCollector()
+
+			validateStorageConfig(cfg, nil, "test.yaml", collector)
+
+			if tt.valid {
+				assert.False(t, collector.HasErrors(), "Expected %q to be accepted", tt.compression)
+				return
+			}
+			require.Equal(t, 1, collector.Count())
+			message := collector.Errors()[0].Message
+			assert.Contains(t, message, "'gzip'")
+			assert.Contains(t, message, tt.compression)
+		})
+	}
+}
