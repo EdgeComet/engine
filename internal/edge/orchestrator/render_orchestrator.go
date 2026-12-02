@@ -882,7 +882,8 @@ func redirectLocationFromMetadata(meta *cache.CacheMetadata) string {
 
 // tryPullFromRemoteSmartly attempts to pull cache from remote with smart storage decision
 // Returns (RenderResult, true) if successful, (nil, false) if pull failed/not needed
-// Uses replicate_on_pull to decide storage: true = store locally, false = memory-only (proxy mode)
+// Uses replicate_on_pull to decide storage: true = a distribution target stores a copy that eg_ids
+// lists or will list, false = memory-only (proxy mode)
 // Parameters:
 //   - renderCtx: request context
 //   - metadata: pre-fetched cache metadata (if nil, will fetch internally)
@@ -960,9 +961,14 @@ func (ro *RenderOrchestrator) tryPullFromRemoteSmartly(
 		isTarget = false
 	}
 
-	if isTarget {
-		// Current EG is a distribution target - pull AND store (healing OR normal ownership)
-		replicationFactor := renderCtx.ResolvedConfig.Sharding.ReplicationFactor
+	// A target stores only a copy that eg_ids lists: its own missing file, or a new holder while the
+	// entry is under-replicated. The rendering EG always holds a copy, so a hash target can be left
+	// out of a full eg_ids; a file it stored would never be served and would be re-pulled per request.
+	replicationFactor := renderCtx.ResolvedConfig.Sharding.ReplicationFactor
+	storeLocally := isTarget &&
+		(metadata.HasEgID(ro.cacheCoord.shardingManager.GetEgID()) || metadata.Count() < replicationFactor)
+
+	if storeLocally {
 		renderCtx.Logger.Info("Current EG is distribution target for this cache, pulling and storing locally",
 			zap.String("cache_key", renderCtx.CacheKey.String()),
 			zap.Int("current_replicas", len(egIDs)),
@@ -983,9 +989,9 @@ func (ro *RenderOrchestrator) tryPullFromRemoteSmartly(
 			zap.Duration("duration", time.Since(startTime)))
 		return result, true
 	} else {
-		// Current EG is NOT a target - pull to memory only (proxy mode, don't store)
-		renderCtx.Logger.Info("Current EG is NOT distribution target, pulling to memory only",
+		renderCtx.Logger.Info("Current EG does not store this cache, pulling to memory only",
 			zap.String("cache_key", renderCtx.CacheKey.String()),
+			zap.Bool("is_target", isTarget),
 			zap.Int("replicas", len(egIDs)),
 			zap.Bool("is_bypass_cache", isBypassCache))
 

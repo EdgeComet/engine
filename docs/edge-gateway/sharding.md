@@ -77,9 +77,9 @@ Use push on render when you need immediate cache availability across the cluster
 When an instance receives a request for content it doesn't have locally, it pulls from another instance that has the cache entry.
 
 **replicate_on_pull: true (default)**
-- Stores the pulled content to local disk
-- Subsequent requests served from local cache
-- Gradually distributes cache as content is accessed
+- Stores the pulled content to local disk when the instance is a distribution target and the entry has fewer copies than `replication_factor`, which restores a copy lost to a failed push
+- A distribution target also restores its own copy when Redis metadata lists it but the file is missing
+- Otherwise serves from memory without storing
 
 **replicate_on_pull: false**
 - Serves pulled content from memory without storing

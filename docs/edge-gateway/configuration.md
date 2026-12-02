@@ -438,7 +438,7 @@ cache_sharding:
   # Default: true
   push_on_render: true
 
-  # Store pulled cache locally
+  # Let a distribution target store pulled cache to restore a missing replica
   # Default: true
   replicate_on_pull: true
 

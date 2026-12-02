@@ -76,7 +76,7 @@ The system supports three distribution strategies:
 * `random` shuffles healthy EGs for load balancing but sacrifices determinism.
 * `primary_only` disables distribution entirely, storing cache only on the rendering EG.
 
-Main configuration includes `replication_factor` (number of copies per cache entry, default 2), `push_on_render` (proactively replicate to target EGs after rendering), and `replicate_on_pull` (store pulled cache locally or serve from memory only). 
+Main configuration includes `replication_factor` (number of copies per cache entry, default 2), `push_on_render` (proactively replicate to target EGs after rendering), and `replicate_on_pull` (let distribution targets store pulled cache to restore missing replicas, or always serve it from memory). 
 All inter-EG communication uses a shared `internal_auth_key` for authentication.
 
 When an EG renders a page, it saves locally and pushes to replica EGs in parallel via HTTP POST. When a cache miss occurs locally but Redis metadata shows other EGs have it, the system pulls from a remote peer. This provides redundancy while distributing storage load across the cluster.

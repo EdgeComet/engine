@@ -594,6 +594,8 @@ func (cc *CacheCoordinator) pullCacheContent(
 // TryPullFromRemote attempts to pull cache from remote EGs and stores locally
 // Accepts metadata as parameter (caller should already have it from LookupCache)
 // Returns (metadata, true) if successful, (nil, false) otherwise
+// Adds this EG to eg_ids without checking the replication factor: the caller
+// (tryPullFromRemoteSmartly) decides whether this EG may hold a copy.
 func (cc *CacheCoordinator) TryPullFromRemote(renderCtx *edgectx.RenderContext, metadata *cache.CacheMetadata) (*cache.CacheMetadata, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -620,20 +622,6 @@ func (cc *CacheCoordinator) TryPullFromRemote(renderCtx *edgectx.RenderContext, 
 	// Add self if not already present (idempotent)
 	if !metadata.HasEgID(selfEgID) {
 		previousCount := metadata.Count()
-
-		// Check if replication factor would be exceeded
-		replicationFactor := renderCtx.ResolvedConfig.Sharding.ReplicationFactor
-		if previousCount >= replicationFactor {
-			renderCtx.Logger.Info("Skipping metadata update - replication factor already satisfied",
-				zap.String("cache_key", cacheKey),
-				zap.String("self_eg_id", selfEgID),
-				zap.Int("current_replicas", previousCount),
-				zap.Int("target_replicas", replicationFactor),
-				zap.Strings("existing_eg_ids", metadata.EgIDs))
-			// Cache is stored locally for serving, but not added to cluster eg_ids
-			return metadata, true
-		}
-
 		metadata.AddEgID(selfEgID)
 
 		// Update metadata in Redis
