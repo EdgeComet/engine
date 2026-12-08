@@ -14,9 +14,6 @@ import (
 	"github.com/valyala/fasthttp"
 	"go.uber.org/zap"
 
-	"github.com/edgecomet/engine/internal/common/config"
-	"github.com/edgecomet/engine/internal/edge/bypass"
-	"github.com/edgecomet/engine/internal/edge/orchestrator"
 	"github.com/edgecomet/engine/internal/edge/rsclient"
 	"github.com/edgecomet/engine/pkg/types"
 )
@@ -266,7 +263,7 @@ func TestProcessBypassRecache_OriginStatusRetryTable(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rs := localOriginBypassService()
+			rs := localOriginBypassService(t)
 
 			renderCtx := bypassRecacheContext(true, time.Minute)
 			renderCtx.Host = &types.Host{ID: 1, Domain: "example.com"}
@@ -287,14 +284,10 @@ func TestProcessBypassRecache_OriginStatusRetryTable(t *testing.T) {
 }
 
 // localOriginBypassService fetches from a loopback test origin, which the SSRF-safe dialer would
-// otherwise refuse.
-func localOriginBypassService() *RecacheService {
-	ssrfDisabled := false
-	return &RecacheService{
-		logger:     zap.NewNop(),
-		cacheCoord: &orchestrator.CacheCoordinator{},
-		bypassSvc: bypass.NewBypassService(&config.GlobalBypassConfig{
-			SSRFProtection: &ssrfDisabled,
-		}, zap.NewNop()),
-	}
+// otherwise refuse. The read looks up the cached entry for its fetch spelling, so the coordinator
+// is a real one.
+func localOriginBypassService(t *testing.T) *RecacheService {
+	rs, _ := successPathService(t)
+	rs.bypassSvc = stampBypassService()
+	return rs
 }

@@ -20,12 +20,14 @@ import (
 )
 
 // bypassRecacheContext builds the minimal context processBypassRecache reads before it reaches
-// the bypass fetch: the skip checks run first, so no live dependencies are needed.
+// the bypass fetch: the skip checks run first, so no live dependencies are needed. ReadPage routes
+// on the action.
 func bypassRecacheContext(enabled bool, ttl time.Duration) *edgectx.RenderContext {
 	return &edgectx.RenderContext{
 		CacheKey: &types.CacheKey{HostID: 1, DimensionID: 0, URLHash: 42},
 		Logger:   zap.NewNop(),
 		ResolvedConfig: &config.ResolvedConfig{
+			Action: types.ActionBypass,
 			Bypass: config.ResolvedBypassConfig{
 				Cache: config.ResolvedBypassCacheConfig{
 					Enabled: enabled,
@@ -85,10 +87,9 @@ func TestClassifyStatus_UncacheableStatusIsNotSkipped(t *testing.T) {
 // "Bypass fetch completed successfully" and answer 200. The transport marker makes it a
 // retryable network_error carrying no status code - the 502 was never sent by the origin.
 func TestProcessBypassRecache_UnreachableOriginIsNetworkError(t *testing.T) {
-	rs := &RecacheService{
-		logger:    zap.NewNop(),
-		bypassSvc: bypass.NewBypassService(&config.GlobalBypassConfig{}, zap.NewNop()),
-	}
+	// The read looks up the cached entry for its fetch spelling, so the coordinator is a real one.
+	rs, _ := successPathService(t)
+	rs.bypassSvc = bypass.NewBypassService(&config.GlobalBypassConfig{}, zap.NewNop())
 
 	renderCtx := bypassRecacheContext(true, time.Minute)
 	renderCtx.Host = &types.Host{ID: 1, Domain: "example.com"}
@@ -157,12 +158,8 @@ func TestProcessBypassRecache_BinaryContentTypeIsSkipped(t *testing.T) {
 	}))
 	defer origin.Close()
 
-	ssrfProtection := false
-	rs := &RecacheService{
-		logger:     zap.NewNop(),
-		cacheCoord: &orchestrator.CacheCoordinator{},
-		bypassSvc:  bypass.NewBypassService(&config.GlobalBypassConfig{SSRFProtection: &ssrfProtection}, zap.NewNop()),
-	}
+	rs, _ := successPathService(t)
+	rs.bypassSvc = stampBypassService()
 
 	renderCtx := bypassRecacheContext(true, time.Minute)
 	renderCtx.ResolvedConfig.Bypass.Cache.StatusCodes = []int{200}

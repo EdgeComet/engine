@@ -33,10 +33,16 @@ func decisionStatusServable(statusCode int) bool {
 		(statusCode >= minNonSuccessStatus && statusCode <= maxHTTPStatusCode)
 }
 
-// PreRenderHook answers a request without rendering it. It runs after the cache lookup and after
-// the render lock is held, so it costs nothing on a cache hit and runs once per URL under
-// contention, and it runs before a render service tab is reserved so a short-circuit does not
-// occupy Chrome.
+// PreRenderHook answers a request without rendering it. Two slots take this type:
+//
+//   - The pre-render slot (SetPreRenderHook) runs after the cache lookup and after the render lock
+//     is held, so it costs nothing on a cache hit and runs once per URL under contention, and it
+//     runs before a render service tab is reserved so a short-circuit does not occupy Chrome. Its
+//     answer is cached for the full TTL.
+//   - The pre-cache slot (SetPreCacheHook) runs before the cache lookup, for the render and the
+//     bypass action, on every request including a cache hit. Its answer is served but never
+//     cached, and is reported as a bypass. A recache does not ask it: the recache's slot for the
+//     same URLs is RecacheService.SetRecacheHook, of its own type.
 //
 // It exists for origins that cannot report a status honestly - a single-page app whose shell
 // answers 200 for every URL, where whether a URL is really a 404 or a redirect has to be
@@ -67,6 +73,8 @@ type PreRenderDecision struct {
 	StatusCode int
 	// Location is written as the Location header, for redirect status codes.
 	Location string
+	// RuleIDs is reported in the event of the answer.
+	RuleIDs []uint32
 }
 
 // RunPreRenderHook returns the decision to act on, or nil to render normally.
@@ -135,5 +143,6 @@ func (d *PreRenderDecision) AsProcessedContent() *ProcessedContent {
 			StatusCode: d.StatusCode,
 			Location:   d.Location,
 		},
+		RuleIDs: d.RuleIDs,
 	}
 }

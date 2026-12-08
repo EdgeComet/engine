@@ -44,7 +44,20 @@ const (
 // Reporting it as a failure made the daemon retry to MaxRetries, and every attempt raised an
 // error on both services, which is what drowned Rollbar.
 // Origin failures are NOT skips: they are classified via recacheError so they stay countable.
+// A RecacheHook may return it too, wrapped, with the same outcome.
 var ErrRecacheSkipped = errors.New("recache skipped")
+
+// RecacheHook can take a recache over. It is asked once, after the mode override and before the
+// routing to the bypass or the render path, and never for a status action. handled false lets the
+// recache go on and err is ignored. handled true ends the recache with err: nil is a success, an
+// error wrapping ErrRecacheSkipped is a skip with no event, and any other error is a failure that
+// ProcessRecache classifies and emits. A panic is a failure. There is no time limit of its own: the
+// hook may read the whole page with ReadPage.
+//
+// renderCtx is a recache context: HTTPCtx and ClientIP are nil, and GetContext returns a cancelled
+// context, so the hook's own outbound calls, such as a lookup, take ctx. ReadPage does not stop on
+// ctx alone: see ReadPage.
+type RecacheHook func(ctx context.Context, renderCtx *edgectx.RenderContext) (handled bool, err error)
 
 // RecacheService handles background cache recaching operations
 type RecacheService struct {
@@ -57,6 +70,7 @@ type RecacheService struct {
 	eventEmitter     events.EventEmitter
 	contentProcessor orchestrator.ContentProcessor
 	preRenderHook    orchestrator.PreRenderHook
+	recacheHook      RecacheHook
 	instanceID       string
 	logger           *zap.Logger
 }
@@ -90,7 +104,8 @@ func NewRecacheService(
 // Validates host and dimension, then renders or bypass-fetches the URL and saves
 // to cache. mode optionally overrides the configured action: "render" forces a
 // Chrome render (stored as render cache), "bypass" forces an origin fetch (stored
-// as bypass cache), and "" respects the dimension/url-rule action.
+// as bypass cache), and "" respects the dimension/url-rule action. A RecacheHook can take the
+// recache over before it is routed.
 func (rs *RecacheService) ProcessRecache(ctx context.Context, url string, hostID, dimensionID int, mode string) (err error) {
 	attempt := &precacheAttempt{url: url, hostID: hostID, dimensionID: dimensionID, startTime: time.Now()}
 
@@ -191,9 +206,16 @@ func (rs *RecacheService) ProcessRecache(ctx context.Context, url string, hostID
 			fmt.Sprintf("mode:render unsupported for URL %q: render config unresolved (bypass set via url_rule)", url))
 	}
 
+	// The live path answers a status action before any hook, and a status action has no render
+	// config to read the page with.
+	if rs.recacheHook != nil && !renderCtx.ResolvedConfig.Action.IsStatusAction() {
+		if handled, hookErr := rs.runRecacheHook(ctx, renderCtx); handled {
+			return hookErr
+		}
+	}
+
 	// Route to bypass recache if the effective action is bypass
 	if renderCtx.ResolvedConfig.Action == types.ActionBypass {
-		rs.resolveFetchURL(renderCtx)
 		return rs.processBypassRecache(ctx, url, renderCtx, attempt.startTime)
 	}
 
@@ -216,80 +238,36 @@ func (rs *RecacheService) ProcessRecache(ctx context.Context, url string, hostID
 		})
 	}
 
-	rs.resolveFetchURL(renderCtx)
-
-	// Select and reserve render service tab
-	reservation, err := rs.selectServiceAndReserveTab(ctx, requestID, renderCtx.Logger)
-	if err != nil || reservation == nil {
-		message := "no render service available"
-		if err != nil {
-			message = fmt.Sprintf("%s: %v", message, err)
-		}
-		return retryableFailure(types.ErrorTypeRenderUnavailable, noOriginStatus, message).withCause(err)
-	}
-
-	// Release tab when done
-	defer rs.releaseTabReservation(context.Background(), reservation, renderCtx.Logger)
-
-	// Build render request using resolved config (includes merged Global -> Host -> Pattern settings)
-	dimension := host.Dimensions[dimensionName]
-	renderReq := orchestrator.BuildRenderRequest(renderCtx.FetchURL, requestID, host.RenderKey, reservation.TabID, &renderCtx.ResolvedConfig.Render, &dimension)
-	renderReq.Headers = renderCtx.ClientHeaders
-
-	// Build service URL
-	serviceURL := fmt.Sprintf("http://%s:%d", reservation.Address, reservation.Port)
-
-	// Call render service
-	renderCtx.Logger.Info("Sending render request to service",
-		zap.String("service_id", reservation.ServiceID),
-		zap.Int("tab_id", reservation.TabID),
-		zap.String("service_url", serviceURL))
-
-	// Stamped before the call: a call that times out after Chrome already reached the origin
-	// still records what was attempted. OriginResponseHeaders is cleared in the same step so a
-	// response from an earlier attempt cannot outlive the request that produced it.
-	renderCtx.OriginRequestHeaders = renderCtx.ResolvedConfig.RedactRequestHeaders(renderReq.InjectedHeaders())
-	renderCtx.OriginResponseHeaders = nil
-
-	renderResp, err := rs.rsClient.CallRenderService(ctx, serviceURL, renderReq)
+	page, err := rs.ReadPage(ctx, renderCtx)
 	if err != nil {
-		return classifyRenderCallError(err)
+		return err
 	}
-
-	renderCtx.OriginResponseHeaders = renderResp.Headers
-
-	if failure := orchestrator.ValidateRenderResponse(renderResp); failure != nil {
-		return classifyRenderFailure(failure)
-	}
+	renderResult := page.Render
 
 	// Recache succeeds exactly where the live path caches (render_orchestrator.go: status in
 	// Cache.StatusCodes), so a host configuring status_codes: [200, 404] can refresh its 404s.
-	statusCode := renderResp.Metrics.StatusCode
+	statusCode := page.StatusCode()
 	if failure := rs.classifyStatus(statusCode, renderCtx.ResolvedConfig.Cache.StatusCodes); failure != nil {
-		return failure.withRedirect(renderResp.Metrics.FinalURL)
+		return failure.withRedirect(page.RedirectLocation())
 	}
 
 	// The live path serves such a URL via bypass and caches nothing; storing the render here would
 	// write the viewer stub it refuses to cache.
-	if contentType := orchestrator.ContentTypeHeaderValue(renderResp.Headers); !orchestrator.IsCacheableContentType(contentType) {
+	if contentType := page.ContentType(); !orchestrator.IsCacheableContentType(contentType) {
 		return fmt.Errorf("%w: non-cacheable content type %q", ErrRecacheSkipped, contentType)
 	}
 
 	renderCtx.Logger.Info("Render completed",
 		zap.Int("status_code", statusCode),
-		zap.Int("html_size", len(renderResp.HTML)))
+		zap.Int("html_size", len(renderResult.HTML)))
 
-	// Convert response to RenderServiceResult and save to cache
-	renderResult := rs.buildRenderResult(renderResp)
-
-	stripScripts := renderCtx.ResolvedConfig.Render.StripScripts
 	processed := orchestrator.ProcessContent(
 		ctx,
-		renderResult.HTML,
-		renderResult.StatusCode,
-		renderResult.Headers,
+		page.Body(),
+		statusCode,
+		page.Headers(),
 		url,
-		stripScripts,
+		page.StripScripts(),
 		renderCtx.Host.ID,
 		rs.contentProcessor,
 		renderCtx.Logger,
@@ -300,7 +278,7 @@ func (rs *RecacheService) ProcessRecache(ctx context.Context, url string, hostID
 			cacheTTL:    renderCtx.ResolvedConfig.Cache.TTL,
 			expired:     renderCtx.ResolvedConfig.Cache.Expired,
 			eventSource: orchestrator.ServedFromRender,
-			serviceID:   reservation.ServiceID,
+			serviceID:   page.ServiceID,
 			metrics:     &renderResult.Metrics,
 			renderTime:  renderResult.RenderTime,
 		})
@@ -309,7 +287,7 @@ func (rs *RecacheService) ProcessRecache(ctx context.Context, url string, hostID
 	renderResult.HTML = processed.HTML
 
 	totalDuration := time.Since(attempt.startTime)
-	if err := rs.saveToCache(ctx, renderCtx, renderResult, processed.PageSEO, processed.RuleIDs, processed.OriginalPageSEO, processed.Extraction, reservation.ServiceID, totalDuration); err != nil {
+	if err := rs.saveToCache(ctx, renderCtx, renderResult, processed.PageSEO, processed.RuleIDs, processed.OriginalPageSEO, processed.Extraction, page.ServiceID, totalDuration); err != nil {
 		return err
 	}
 
@@ -446,32 +424,16 @@ func (rs *RecacheService) processBypassRecache(ctx context.Context, url string, 
 		return fmt.Errorf("%w: bypass cache TTL is 0", ErrRecacheSkipped)
 	}
 
-	bypassResp, err := rs.bypassSvc.FetchContent(bypass.FetchTarget{URL: renderCtx.FetchURL, ExactPath: renderCtx.FetchExact}, renderCtx.ResolvedConfig.Bypass, renderCtx.ClientHeaders, renderCtx.Host.RenderKey, renderCtx.Logger)
+	page, err := rs.ReadPage(ctx, renderCtx)
 	if err != nil {
-		return retryableFailure(types.ErrorTypeNetworkError, noOriginStatus,
-			fmt.Sprintf("bypass fetch failed: %v", err)).withCause(err)
+		return err
 	}
-
-	// Ahead of the transport-error and status classifications below: a failure row is built from
-	// this same context and carries the attempt's headers.
-	renderCtx.OriginRequestHeaders = renderCtx.ResolvedConfig.RedactRequestHeaders(bypassResp.SentHeaders)
-	renderCtx.OriginResponseHeaders = bypassResp.Headers
-
-	// An unreachable origin comes back as a synthetic 502, not an error. Report the transport
-	// failure with no status code - the 502 was never sent by the origin.
-	if bypassResp.TransportError != "" {
-		return retryableFailure(types.ErrorTypeNetworkError, noOriginStatus,
-			fmt.Sprintf("origin unreachable: %s", bypassResp.TransportError))
-	}
-
-	renderCtx.Logger.Info("Bypass fetch completed",
-		zap.Int("status_code", bypassResp.StatusCode),
-		zap.Int("response_size", len(bypassResp.Body)))
+	bypassResp := page.Bypass
 
 	// Classification replaces CanSaveBypassCache here: its Enabled/TTL checks are already done
 	// above, and folding an uncacheable origin status into a skip is what hid origin outages.
 	if failure := rs.classifyStatus(bypassResp.StatusCode, renderCtx.ResolvedConfig.Bypass.Cache.StatusCodes); failure != nil {
-		return failure.withRedirect(orchestrator.LocationHeaderValue(bypassResp.Headers))
+		return failure.withRedirect(page.RedirectLocation())
 	}
 
 	if !orchestrator.IsCacheableContentType(bypassResp.ContentType) {
@@ -482,14 +444,11 @@ func (rs *RecacheService) processBypassRecache(ctx context.Context, url string, 
 		return fmt.Errorf("%w: render cache already exists", ErrRecacheSkipped)
 	}
 
-	// Only HTML responses are content-processed, mirroring the live bypass serve path
-	// (render_orchestrator serveBypass): non-HTML bodies (PDF, JSON, images) must not be
-	// parsed as HTML, run through SEO/EdgeSEO, or fed to extraction.
 	var processed *orchestrator.ProcessedContent
-	if orchestrator.IsHTMLContentTypeValue(bypassResp.ContentType) {
+	if page.Processed() {
 		processed = orchestrator.ProcessContent(
-			ctx, bypassResp.Body, bypassResp.StatusCode, bypassResp.Headers, url,
-			false, renderCtx.Host.ID, rs.contentProcessor, renderCtx.Logger,
+			ctx, page.Body(), page.StatusCode(), page.Headers(), url,
+			page.StripScripts(), renderCtx.Host.ID, rs.contentProcessor, renderCtx.Logger,
 		)
 	}
 
@@ -547,6 +506,198 @@ func (rs *RecacheService) processBypassRecache(ctx context.Context, url string, 
 		zap.String("cache_key", renderCtx.CacheKey.String()))
 
 	return nil
+}
+
+// PageRead is the page ReadPage read: a render or an origin fetch.
+type PageRead struct {
+	// Source is orchestrator.ServedFromRender or orchestrator.ServedFromBypass.
+	Source orchestrator.ResponseSource
+	// Render and ServiceID are set for a render.
+	Render    *orchestrator.RenderServiceResult
+	ServiceID string
+	// Bypass is set for an origin fetch.
+	Bypass *bypass.BypassResponse
+
+	stripScripts bool
+}
+
+func (p *PageRead) rendered() bool {
+	return p.Source == orchestrator.ServedFromRender
+}
+
+// StatusCode is the status the origin answered.
+func (p *PageRead) StatusCode() int {
+	if p.rendered() {
+		return p.Render.StatusCode
+	}
+	return p.Bypass.StatusCode
+}
+
+// RedirectLocation is a render's final URL or a fetch's Location header. Both are set for any
+// status, so a caller gates on the status code.
+func (p *PageRead) RedirectLocation() string {
+	if p.rendered() {
+		return p.Render.RedirectLocation
+	}
+	return orchestrator.LocationHeaderValue(p.Bypass.Headers)
+}
+
+// ContentType is the Content-Type the origin answered with.
+func (p *PageRead) ContentType() string {
+	if p.rendered() {
+		return orchestrator.ContentTypeHeaderValue(p.Render.Headers)
+	}
+	return p.Bypass.ContentType
+}
+
+// Body is the rendered HTML or the fetched body.
+func (p *PageRead) Body() []byte {
+	if p.rendered() {
+		return p.Render.HTML
+	}
+	return p.Bypass.Body
+}
+
+// Headers are the origin's response headers as received.
+func (p *PageRead) Headers() map[string][]string {
+	if p.rendered() {
+		return p.Render.Headers
+	}
+	return p.Bypass.Headers
+}
+
+// StripScripts is the render config's strip_scripts for a render, false for a fetch.
+func (p *PageRead) StripScripts() bool {
+	return p.stripScripts
+}
+
+// Processed reports whether the page goes through the content step. A render is processed when its
+// content type is cacheable: Chrome renders a PDF to its empty viewer stub. A fetch is processed
+// only when it is HTML, mirroring the live bypass serve path (render_orchestrator serveBypass):
+// non-HTML bodies (PDF, JSON, images) must not be parsed as HTML, run through SEO/EdgeSEO, or fed
+// to extraction.
+func (p *PageRead) Processed() bool {
+	if p.rendered() {
+		return orchestrator.IsCacheableContentType(p.ContentType())
+	}
+	return orchestrator.IsHTMLContentTypeValue(p.ContentType())
+}
+
+// ServerError fails a read whose origin answered 500 or more, classified as the recache classifies
+// that status. Below 500 it returns a plain nil: a nil *recacheError in an error is not nil.
+func (p *PageRead) ServerError() error {
+	if p.StatusCode() < statusServerErrorMin {
+		return nil
+	}
+	return classifyUncacheableStatus(p.StatusCode())
+}
+
+// ReadPage reads the page of a recache: a render, or an origin fetch for the bypass action. It
+// checks and writes no cache, but first switches to the fetch spelling the cached entry recorded.
+// Its errors are the recache's classified failures, so a RecacheHook that returns one unchanged
+// gets the failure event and the retry instruction the recache itself would give.
+// ctx bounds the render call only: the fetch ends at its bypass time-out, the tab reservation has its own.
+func (rs *RecacheService) ReadPage(ctx context.Context, renderCtx *edgectx.RenderContext) (*PageRead, error) {
+	rs.resolveFetchURL(renderCtx)
+	if renderCtx.ResolvedConfig.Action == types.ActionBypass {
+		return rs.readBypass(renderCtx)
+	}
+	return rs.readRender(ctx, renderCtx)
+}
+
+// readRender holds the render service tab for the render call only.
+func (rs *RecacheService) readRender(ctx context.Context, renderCtx *edgectx.RenderContext) (*PageRead, error) {
+	reservation, err := rs.selectServiceAndReserveTab(ctx, renderCtx.RequestID, renderCtx.Logger)
+	if err != nil || reservation == nil {
+		message := "no render service available"
+		if err != nil {
+			message = fmt.Sprintf("%s: %v", message, err)
+		}
+		return nil, retryableFailure(types.ErrorTypeRenderUnavailable, noOriginStatus, message).withCause(err)
+	}
+
+	defer rs.releaseTabReservation(context.Background(), reservation, renderCtx.Logger)
+
+	// Build render request using resolved config (includes merged Global -> Host -> Pattern settings)
+	dimension := renderCtx.Host.Dimensions[renderCtx.Dimension]
+	renderReq := orchestrator.BuildRenderRequest(renderCtx.FetchURL, renderCtx.RequestID, renderCtx.Host.RenderKey, reservation.TabID, &renderCtx.ResolvedConfig.Render, &dimension)
+	renderReq.Headers = renderCtx.ClientHeaders
+
+	serviceURL := fmt.Sprintf("http://%s:%d", reservation.Address, reservation.Port)
+
+	renderCtx.Logger.Info("Sending render request to service",
+		zap.String("service_id", reservation.ServiceID),
+		zap.Int("tab_id", reservation.TabID),
+		zap.String("service_url", serviceURL))
+
+	// Stamped before the call: a call that times out after Chrome already reached the origin
+	// still records what was attempted. OriginResponseHeaders is cleared in the same step so a
+	// response from an earlier attempt cannot outlive the request that produced it.
+	renderCtx.OriginRequestHeaders = renderCtx.ResolvedConfig.RedactRequestHeaders(renderReq.InjectedHeaders())
+	renderCtx.OriginResponseHeaders = nil
+
+	renderResp, err := rs.rsClient.CallRenderService(ctx, serviceURL, renderReq)
+	if err != nil {
+		return nil, classifyRenderCallError(err)
+	}
+
+	renderCtx.OriginResponseHeaders = renderResp.Headers
+
+	if failure := orchestrator.ValidateRenderResponse(renderResp); failure != nil {
+		return nil, classifyRenderFailure(failure)
+	}
+
+	return &PageRead{
+		Source:       orchestrator.ServedFromRender,
+		Render:       rs.buildRenderResult(renderResp),
+		ServiceID:    reservation.ServiceID,
+		stripScripts: renderCtx.ResolvedConfig.Render.StripScripts,
+	}, nil
+}
+
+func (rs *RecacheService) readBypass(renderCtx *edgectx.RenderContext) (*PageRead, error) {
+	bypassResp, err := rs.bypassSvc.FetchContent(bypass.FetchTarget{URL: renderCtx.FetchURL, ExactPath: renderCtx.FetchExact}, renderCtx.ResolvedConfig.Bypass, renderCtx.ClientHeaders, renderCtx.Host.RenderKey, renderCtx.Logger)
+	if err != nil {
+		return nil, retryableFailure(types.ErrorTypeNetworkError, noOriginStatus,
+			fmt.Sprintf("bypass fetch failed: %v", err)).withCause(err)
+	}
+
+	// Ahead of the transport-error check and of the caller's status classification: a failure row
+	// is built from this same context and carries the attempt's headers.
+	renderCtx.OriginRequestHeaders = renderCtx.ResolvedConfig.RedactRequestHeaders(bypassResp.SentHeaders)
+	renderCtx.OriginResponseHeaders = bypassResp.Headers
+
+	// An unreachable origin comes back as a synthetic 502, not an error. Report the transport
+	// failure with no status code - the 502 was never sent by the origin.
+	if bypassResp.TransportError != "" {
+		return nil, retryableFailure(types.ErrorTypeNetworkError, noOriginStatus,
+			fmt.Sprintf("origin unreachable: %s", bypassResp.TransportError))
+	}
+
+	renderCtx.Logger.Info("Bypass fetch completed",
+		zap.Int("status_code", bypassResp.StatusCode),
+		zap.Int("response_size", len(bypassResp.Body)))
+
+	return &PageRead{Source: orchestrator.ServedFromBypass, Bypass: bypassResp}, nil
+}
+
+// runRecacheHook turns a panic of the hook into a failure of this recache, which the daemon gets
+// as an answer and the events table as a failure row. Retryable, like any failure the recache
+// cannot classify.
+func (rs *RecacheService) runRecacheHook(ctx context.Context, renderCtx *edgectx.RenderContext) (handled bool, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			renderCtx.Logger.Error("Recache hook panicked",
+				zap.Any("panic", recovered),
+				zap.Stack("stack"))
+
+			handled = true
+			err = retryableFailure(types.ErrorTypeUnknown, noOriginStatus,
+				fmt.Sprintf("recache hook panicked: %v", recovered))
+		}
+	}()
+
+	return rs.recacheHook(ctx, renderCtx)
 }
 
 // getHostByID retrieves a host configuration by ID
@@ -737,6 +888,13 @@ func (rs *RecacheService) SetContentProcessor(cp orchestrator.ContentProcessor) 
 // for what a half-wired pair does to a URL's cached status.
 func (rs *RecacheService) SetPreRenderHook(h orchestrator.PreRenderHook) {
 	rs.preRenderHook = h
+}
+
+// SetRecacheHook sets an optional hook that can take a recache over. See RecacheHook.
+//
+// Wire this together with RenderOrchestrator.SetPreCacheHook or not at all: see the note there.
+func (rs *RecacheService) SetRecacheHook(h RecacheHook) {
+	rs.recacheHook = h
 }
 
 // hostHasDomain checks if the given hostname matches any of the host's configured domains

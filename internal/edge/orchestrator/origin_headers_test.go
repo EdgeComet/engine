@@ -159,11 +159,17 @@ func (h *stampHarness) storeStaleRenderEntry(t *testing.T, renderCtx *edgectx.Re
 func stampRenderContext(t *testing.T, targetURL string) *edgectx.RenderContext {
 	t.Helper()
 
+	return stampRenderContextWithin(t, targetURL, stampRequestTTL)
+}
+
+func stampRenderContextWithin(t *testing.T, targetURL string, budget time.Duration) *edgectx.RenderContext {
+	t.Helper()
+
 	httpCtx := &fasthttp.RequestCtx{}
 	httpCtx.Request.Header.SetMethod("GET")
 	httpCtx.Request.SetRequestURI("/page")
 
-	renderCtx := edgectx.NewRenderContext("req-stamp", httpCtx, zap.NewNop(), stampRequestTTL)
+	renderCtx := edgectx.NewRenderContext("req-stamp", httpCtx, zap.NewNop(), budget)
 	renderCtx.TargetURL = targetURL
 	renderCtx.WithFetchURL(targetURL, false)
 	renderCtx.URLHash = 0xabc123

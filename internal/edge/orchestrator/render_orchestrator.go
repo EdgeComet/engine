@@ -113,6 +113,7 @@ type RenderOrchestrator struct {
 
 	contentProcessor ContentProcessor // optional, nil = no-op
 	preRenderHook    PreRenderHook    // optional, nil = no-op
+	preCacheHook     PreRenderHook    // optional, nil = no-op
 }
 
 // SetContentProcessor sets an optional content processor for post-render transformations.
@@ -129,6 +130,16 @@ func (ro *RenderOrchestrator) SetContentProcessor(cp ContentProcessor) {
 // between the two answers on every cache cycle.
 func (ro *RenderOrchestrator) SetPreRenderHook(h PreRenderHook) {
 	ro.preRenderHook = h
+}
+
+// SetPreCacheHook sets an optional hook that answers a request before the cache lookup. Its
+// answer is served with no cache read or write and reported as a bypass.
+//
+// Wire this together with RecacheService.SetRecacheHook, answering the same URLs, or not at all.
+// With only this one set, a recache of a URL the hook answers caches the origin's page and reports
+// the origin's status, so the recache event contradicts what every request of that URL gets.
+func (ro *RenderOrchestrator) SetPreCacheHook(h PreRenderHook) {
+	ro.preCacheHook = h
 }
 
 // RenderServiceResult encapsulates the complete result from a render service call
@@ -195,6 +206,23 @@ func (ro *RenderOrchestrator) ProcessRenderRequest(renderCtx *edgectx.RenderCont
 		zap.String("action", string(resolved.Action)),
 		zap.Duration("cache_ttl", resolved.Cache.TTL),
 		zap.Duration("render_timeout", resolved.Render.Timeout))
+
+	// Ahead of the cache lookup, so every request of a host the hook knows pays for it, a cache
+	// hit included. The field is tested first so a gateway without the hook makes no context.
+	if ro.preCacheHook != nil {
+		hookStart := time.Now().UTC()
+		hookCtx, cancel := renderCtx.GetContext()
+		decision := RunPreRenderHook(hookCtx, ro.preCacheHook, renderCtx)
+		cancel()
+		if decision != nil {
+			ro.metricsCollector.RecordStatusCodeResponse(renderCtx.Host.Domain, renderCtx.Dimension, decision.StatusCode)
+			return ro.serveOverride(renderCtx, decision.AsProcessedContent(), overrideParams{
+				source:       ServedFromBypass,
+				cacheEnabled: false,
+				startTime:    hookStart,
+			})
+		}
+	}
 
 	// 1. CHECK CACHE FIRST, before branching on action (early optimization - avoids
 	// locking for cache hits). A fresh cached record is served regardless of action:
